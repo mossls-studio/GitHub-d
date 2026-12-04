@@ -9,15 +9,26 @@ GitHub 的第三方桌面客户端。目标是解决网页版的两个慢点：*
 
 答案：能。实测数据见 `docs/probe-result.md`。
 
-## 技术选型（待定）
+## 技术选型（已定，2026-12-05）
 
-| 项 | 倾向 | 理由 |
+| 项 | 决定 | 理由 |
 |---|---|---|
-| 壳 | Tauri | 本机已有 colorms / Formatmos / MuxVideo 一套 Rust 经验 |
-| 界面 | egui 或 Web 前端 | 前者与既有项目一致，后者排版更快 |
-| 数据 | GraphQL v4 一次拉取 | 吃 REST 的 N+1 |
-| 缓存 | sqlite + ETag / 条件请求 | 二次打开接近 0 延迟 |
-| 范围 | 只做读 + 轻操作 | 不做完整 Git 客户端，那是 Fork/GitKraken 的地盘 |
+| 界面 | **egui / eframe 0.38** | 与 colorms / Formatmos / MuxVideo 同一套栈；实测与 Web 渲染无实质差别 |
+| 数据 | **GraphQL v4 一次拉取** | 实测 1 次 1.3 s vs REST 47 次 22.9 s |
+| 缓存 | sqlite + ETag / 条件请求 | 待做，目标二次打开 < 100 ms |
+| diff | egui 自绘 + 虚拟化 | 先做三色高亮；不够再考虑嵌 WebView |
+| 范围 | 只做读 + 评论 + 状态 | 不做 commit / push / merge，那是本地 Git 客户端的地盘 |
+
+### 为什么不用 GPUI
+
+实测对比过（见 `demo/`）：注释斜体、抗锯齿、行高字距、滚动抖动——四项在 760×620 的窗口里
+都看不出实质差别。GPUI 的优势要到 Houdini 那种量级（同屏几千节点）才兑现，这里用不上，
+而它的代价是 API 不稳定、生态薄、要读源码。
+
+### 为什么不用 WebView
+
+同样的实测结论：渲染差别不构成理由。多一个 WebView2 进程（50~150 MB）+ 一套 HTML 构建链，
+换不来看得见的收益。真到 diff 页撑不住了再嵌，那时也有 `SetVirtualHostNameToFolderMapping` 这条退路。
 
 ## 不做什么
 
