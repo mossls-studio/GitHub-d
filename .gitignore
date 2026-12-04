@@ -1,6 +1,6 @@
-# Rust
-/target/
-Cargo.lock
+# Rust（target 在任何层级都要忽略，不能只写 /target/）
+target/
+# Cargo.lock 对应用类项目要提交，不忽略
 
 # Node / 前端
 node_modules/
