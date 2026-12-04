@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>diff 渲染对照 · Web</title>
+<style>
+  :root{
+    --bg:#1e1f22; --fg:#bcbec4; --gutter:#2b2d30;
+    --add-bg:#1d2f1d; --add-fg:#a5d6a7;
+    --del-bg:#3a1d1d; --del-fg:#ef9a9a;
+    --kw:#cf8e6d; --str:#6aab73; --com:#7a7e85; --num:#2aacb8; --fn:#56a8f5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace;
+       font-size:13px;line-height:1.55;-webkit-font-smoothing:antialiased}
+  header{padding:14px 18px;border-bottom:1px solid #303236;display:flex;
+         justify-content:space-between;align-items:baseline}
+  header h1{font-size:14px;margin:0;font-weight:600;color:#dfe1e5}
+  header span{font-size:12px;color:#8a8f98}
+  .diff{padding:8px 0}
+  .row{display:flex;min-height:20px}
+  .row:hover{background:rgba(255,255,255,.03)}
+  .ln{width:46px;flex:0 0 46px;text-align:right;padding-right:8px;
+      color:#5a5f66;user-select:none}
+  .mark{width:18px;flex:0 0 18px;text-align:center;color:#7a7e85}
+  .code{white-space:pre;flex:1;padding-right:16px}
+  .add{background:var(--add-bg)}
+  .del{background:var(--del-bg)}
+  .add .mark{color:var(--add-fg)}
+  .del .mark{color:var(--del-fg)}
+  .k{color:var(--kw)} .s{color:var(--str)} .c{color:var(--com);font-style:italic}
+  .n{color:var(--num)} .f{color:var(--fn)}
+  footer{padding:10px 18px;border-top:1px solid #303236;color:#6a6f78;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>src/render.rs &nbsp;<span>+12 −9</span></h1>
+  <span>Web 方案 · 系统字体渲染 + JS 词法着色</span>
+</header>
+
+<div class="diff" id="diff"></div>
+
+<footer>滚动试试，注意文字边缘和滚动时字有没有轻微抖动</footer>
+
+<script>
+const src = [
+  ["ctx", 41, 41, "impl Renderer {"],
+  ["ctx", 42, 42, "    pub fn draw(&mut self, frame: &Frame) -> Result<()> {"],
+  ["del", 43, null, "        let batch = self.build_batch(frame);"],
+  ["del", 44, null, "        self.submit(batch);"],
+  ["add", null, 43, "        // 每帧只重建脏节点，避免整树重算"],
+  ["add", null, 44, "        let dirty = self.track_dirty(frame);"],
+  ["add", null, 45, "        if dirty.is_empty() {"],
+  ["add", null, 46, "            return Ok(());"],
+  ["add", null, 47, "        }"],
+  ["add", null, 48, "        let batch = self.build_batch(&dirty);"],
+  ["add", null, 49, "        self.submit(batch)?;"],
+  ["add", null, 50, "        self.frame_id += 1;"],
+  ["ctx", 45, 51, "        Ok(())"],
+  ["ctx", 46, 52, "    }"],
+  ["ctx", 47, 53, ""],
+  ["ctx", 48, 54, "    fn track_dirty(&self, frame: &Frame) -> Vec<NodeId> {"],
+  ["del", 49, null, "        frame.nodes.iter().map(|n| n.id).collect()"],
+  ["add", null, 55, "        frame.nodes"],
+  ["add", null, 56, "            .iter()"],
+  ["add", null, 57, "            .filter(|n| n.dirty)   // 只保留脏节点"],
+  ["add", null, 58, "            .map(|n| n.id)"],
+  ["add", null, 59, "            .collect()"],
+  ["ctx", 50, 60, "    }"],
+  ["ctx", 51, 61, ""],
+  ["ctx", 52, 62, "    /// 提交绘制批次。「100% 完成」的注释也要能被看见。"],
+  ["ctx", 53, 63, "    fn submit(&mut self, batch: Batch) -> Result<()> {"],
+  ["ctx", 54, 64, "        let bytes = batch.encode()?;"],
+  ["ctx", 55, 65, "        self.gpu.upload(&bytes)?;"],
+  ["ctx", 56, 66, "        self.swapchain.present();"],
+  ["ctx", 57, 67, "        Ok(())"],
+  ["ctx", 58, 68, "    }"],
+  ["ctx", 59, 69, "}"],
+];
+
+const KW = new Set(["impl","pub","fn","let","mut","self","Self","return","if","else","for","match","use","struct","enum","true","false","Ok","Err","Vec","Result","None","Some"]);
+const TY = new Set(["Renderer","Frame","Batch","NodeId","Result","Vec"]);
+
+function esc(s){return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");}
+
+function highlight(line){
+  let out = "", i = 0;
+  while (i < line.length) {
+    // 注释
+    if (line[i] === "/" && line[i+1] === "/") {
+      out += '<span class="c">' + esc(line.slice(i)) + "</span>"; break;
+    }
+    // 字符串
+    if (line[i] === '"') {
+      let j = i + 1;
+      while (j < line.length && line[j] !== '"') { if (line[j] === "\\") j++; j++; }
+      out += '<span class="s">' + esc(line.slice(i, j+1)) + "</span>";
+      i = j + 1; continue;
+    }
+    // 数字
+    if (/[0-9]/.test(line[i])) {
+      let j = i; while (j < line.length && /[0-9._]/.test(line[j])) j++;
+      out += '<span class="n">' + line.slice(i,j) + "</span>"; i = j; continue;
+    }
+    // 标识符
+    if (/[A-Za-z_]/.test(line[i])) {
+      let j = i; while (j < line.length && /[A-Za-z0-9_]/.test(line[j])) j++;
+      const w = line.slice(i, j);
+      if (KW.has(w))      out += '<span class="k">' + w + "</span>";
+      else if (TY.has(w)) out += '<span class="f">' + w + "</span>";
+      else                out += esc(w);
+      i = j; continue;
+    }
+    out += esc(line[i]); i++;
+  }
+  return out;
+}
+
+const root = document.getElementById("diff");
+for (const [kind, oldN, newN, text] of src) {
+  const row = document.createElement("div");
+  row.className = "row " + kind;
+  const ln = kind === "add" ? newN : (kind === "del" ? oldN : newN);
+  const mark = kind === "add" ? "+" : (kind === "del" ? "−" : " ");
+  row.innerHTML =
+    '<div class="ln">' + (ln ?? "") + "</div>" +
+    '<div class="mark">' + mark + "</div>" +
+    '<div class="code">' + highlight(text) + "</div>";
+  root.appendChild(row);
+}
+</script>
+</body>
+</html>
