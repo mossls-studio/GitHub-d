@@ -86,14 +86,19 @@ fn build_job(text: &str, font: &egui::FontId) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = f32::INFINITY;
     let chars: Vec<char> = text.chars().collect();
-    let fmt = |c: Color32| TextFormat { font_id: font.clone(), color: c, ..Default::default() };
+    let fmt = |c: Color32, italics: bool| TextFormat {
+        font_id: font.clone(),
+        color: c,
+        italics,
+        ..Default::default()
+    };
     let mut i = 0usize;
 
     while i < chars.len() {
         // 注释
         if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
             let s: String = chars[i..].iter().collect();
-            job.append(&s, 0.0, fmt(COM));
+            job.append(&s, 0.0, fmt(COM, true));
             break;
         }
         // 字符串
@@ -107,7 +112,7 @@ fn build_job(text: &str, font: &egui::FontId) -> LayoutJob {
             }
             let end = (j + 1).min(chars.len());
             let s: String = chars[i..end].iter().collect();
-            job.append(&s, 0.0, fmt(STR));
+            job.append(&s, 0.0, fmt(STR, false));
             i = end;
             continue;
         }
@@ -118,7 +123,7 @@ fn build_job(text: &str, font: &egui::FontId) -> LayoutJob {
                 j += 1;
             }
             let s: String = chars[i..j].iter().collect();
-            job.append(&s, 0.0, fmt(NUM));
+            job.append(&s, 0.0, fmt(NUM, false));
             i = j;
             continue;
         }
@@ -136,11 +141,11 @@ fn build_job(text: &str, font: &egui::FontId) -> LayoutJob {
             } else {
                 FG
             };
-            job.append(&w, 0.0, fmt(color));
+            job.append(&w, 0.0, fmt(color, false));
             i = j;
             continue;
         }
-        job.append(&chars[i].to_string(), 0.0, fmt(FG));
+        job.append(&chars[i].to_string(), 0.0, fmt(FG, false));
         i += 1;
     }
     job
@@ -270,6 +275,8 @@ fn main() -> eframe::Result<()> {
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([760.0, 620.0])
+            .with_min_inner_size([560.0, 360.0])
+            .with_resizable(true)
             .with_title("diff 渲染对照 · egui"),
         ..Default::default()
     };
