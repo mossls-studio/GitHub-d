@@ -4,10 +4,23 @@ GitHub 的第三方桌面客户端。目标是解决网页版的两个慢点：*
 
 ## 现在的状态
 
-只有验证脚本，还没开始写界面。第一阶段只回答一个问题：
-**用 GraphQL 一次拉完一屏，能不能把刷新做到 1 秒以内。**
+**界面已开工，首个可运行版本已落地（2026-12-06）。**
 
-答案：能。实测数据见 `docs/probe-result.md`。
+- 仓库侧栏 + issue/PR 列表 + 详情与评论三栏跑通，一屏一次 GraphQL 请求
+- 界面用 GitHub Primer 设计语言（明暗两套令牌，见 `src/theme.rs`）
+- 实测：仓库列表 1.2~1.9 s、列表 0.46 s、详情 0.5~0.8 s（一次请求一个数）
+- 还没做：sqlite 缓存 + ETag（目标二次打开 < 100 ms）、写操作（评论 / 改状态）、diff 页
+
+## 跑起来
+
+```powershell
+cargo run                      # 正常启动
+cargo run -- --selftest        # 不起窗口，只验数据层（token → 仓库 → 列表 → 详情）
+cargo run -- --shot D:\暂时\a.bmp --repo rust-lang/rust --shot-delay-ms 9000 [--light]
+                               # 界面就绪后把窗口存成 BMP 再退出，界面自查用
+```
+
+`--repo owner/name` 会强制选中某个仓库（不在自己的列表里就临时插一条），用来给公开仓库截图。
 
 ## 技术选型（已定，2026-12-05）
 
@@ -39,7 +52,18 @@ GitHub 的第三方桌面客户端。目标是解决网页版的两个慢点：*
 ## 目录
 
 ```
+src\main.rs      入口：装字体、起窗口、--selftest / --shot 两个开发参数
+src\app.rs       界面：顶栏 / 仓库侧栏 / issue·PR 列表 / 详情面板 / 状态栏
+src\theme.rs     Primer 令牌（明暗两套）→ egui Style
+src\api.rs       GraphQL 客户端（ureq 连接复用），三个查询
+src\model.rs     数据模型 + 相对时间
+src\md.rs        markdown-lite 渲染（正文与评论）
+src\icons.rs     Octicon 风格图标，全部 painter 现画
+src\shot.rs      开发用：窗口渲染结果写 BMP
+
 probe\graphql-probe.ps1   REST vs GraphQL 的耗时对比，一次性验证脚本
+probe-rs\                 Rust 版实测（keep-alive 下的真实延迟）
+demo\egui-demo\           egui 与 Web 的 diff 渲染对照
 docs\probe-result.md      实测数据与结论
 ```
 

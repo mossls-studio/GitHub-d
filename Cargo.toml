@@ -1,0 +1,17 @@
+[package]
+name = "github-d"
+version = "0.1.0"
+edition = "2021"
+description = "GitHub 第三方桌面客户端（egui + GraphQL，Primer 设计语言）"
+
+[dependencies]
+eframe = "0.38.0"
+ureq = { version = "2", features = ["json", "tls"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+
+# demo / probe-rs 是各自独立的验证工程，不进主 workspace
+[workspace]
+exclude = ["demo/egui-demo", "probe-rs"]

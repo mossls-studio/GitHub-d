@@ -1,0 +1,147 @@
+//! 数据模型：只保留界面真正要用的字段。
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+pub struct Repo {
+    pub owner: String,
+    pub name: String,
+    pub name_with_owner: String,
+    pub description: String,
+    pub is_private: bool,
+    pub stars: u32,
+    pub open_issues: u32,
+    pub open_prs: u32,
+    pub updated_at: String,
+    pub lang: Option<(String, String)>, // (名称, 颜色)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ItemKind {
+    Issue,
+    PullRequest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum State {
+    Open,
+    Closed,
+    Merged,
+    Draft,
+}
+
+#[derive(Clone, Debug)]
+pub struct Label {
+    pub name: String,
+    pub color: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub kind: ItemKind,
+    pub number: u64,
+    pub title: String,
+    pub state: State,
+    pub author: String,
+    pub updated_at: String,
+    pub comment_count: u32,
+    pub labels: Vec<Label>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ItemsPayload {
+    pub items: Vec<Item>,
+    pub issue_total: u64,
+    pub pr_total: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Comment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Detail {
+    pub kind: ItemKind,
+    pub number: u64,
+    pub title: String,
+    pub state: State,
+    pub author: String,
+    pub created_at: String,
+    pub body: String,
+    pub labels: Vec<Label>,
+    pub comments: Vec<Comment>,
+    pub comment_total: u64,
+    // PR 独有
+    pub additions: u64,
+    pub deletions: u64,
+    pub changed_files: u64,
+}
+
+/// ISO8601（`2026-12-05T18:14:00Z`）→ Unix 秒
+fn parse_iso(s: &str) -> Option<i64> {
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let se: i64 = s.get(17..19)?.parse().ok()?;
+
+    // days from civil（Howard Hinnant 的算法）
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = if y2 >= 0 { y2 } else { y2 - 399 } / 400;
+    let yoe = y2 - era * 400;
+    let mp = if mo > 2 { mo - 3 } else { mo + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+
+    Some(days * 86400 + h * 3600 + mi * 60 + se)
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// 相对时间：GitHub 列表里那种「3 小时前」
+pub fn rel_time(iso: &str) -> String {
+    let Some(ts) = parse_iso(iso) else {
+        return String::new();
+    };
+    let diff = (now_secs() - ts).max(0);
+    match diff {
+        0..=59 => "刚刚".to_string(),
+        60..=3599 => format!("{} 分钟前", diff / 60),
+        3600..=86399 => format!("{} 小时前", diff / 3600),
+        86400..=2_591_999 => format!("{} 天前", diff / 86400),
+        2_592_000..=31_535_999 => format!("{} 个月前", diff / 2_592_000),
+        _ => format!("{} 年前", diff / 31_536_000),
+    }
+}
+
+/// 绝对时间：`2026-12-05 18:14`
+pub fn abs_time(iso: &str) -> String {
+    if iso.len() < 16 {
+        return iso.to_string();
+    }
+    format!("{} {}", &iso[0..10], &iso[11..16])
+}
+
+pub fn state_text(state: State, kind: ItemKind) -> &'static str {
+    match (state, kind) {
+        (State::Open, ItemKind::Issue) => "开放",
+        (State::Open, ItemKind::PullRequest) => "开放",
+        (State::Closed, ItemKind::Issue) => "已关闭",
+        (State::Closed, ItemKind::PullRequest) => "已关闭",
+        (State::Merged, _) => "已合并",
+        (State::Draft, _) => "草稿",
+    }
+}
