@@ -83,7 +83,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }"#;
 
-/// 从本机凭据管理器取 GitHub token
+/// 从本机凭据管理器取 GitHub token（慢路径：起一个 git 进程，Git Credential Manager 要 700 ms+）
 pub fn token_from_git() -> Result<String, String> {
     let mut child = Command::new("git")
         .args(["credential", "fill"])
@@ -112,6 +112,159 @@ pub fn token_from_git() -> Result<String, String> {
         }
     }
     Err("本机凭据里没有 github.com 的 token".to_string())
+}
+
+/// 直接读 Windows 凭据管理器（快路径，毫秒级），失败再退回 `git credential fill`
+pub fn token_fast() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        for target in wincred::CANDIDATES {
+            if let Some(t) = wincred::read(target) {
+                if looks_like_token(&t) {
+                    crate::timing::mark(&format!("token 走凭据直读：{target}"));
+                    return Ok(t);
+                }
+            }
+        }
+        crate::timing::mark("凭据直读没拿到，回退 git credential fill");
+    }
+    token_from_git()
+}
+
+/// 开发用：试各个凭据名，只报哪个命中、长度多少，不打印内容
+pub fn cred_probe() {
+    #[cfg(windows)]
+    {
+        for target in wincred::CANDIDATES {
+            match wincred::read(target) {
+                Some(t) => println!(
+                    "命中 {target}：长度 {}，像 token={}",
+                    t.len(),
+                    looks_like_token(&t)
+                ),
+                None => println!("未命中 {target}"),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    println!("只在 Windows 上可用");
+}
+
+/// 粗筛：不是 token 形状的东西（比如误存的别的凭据）就别用
+fn looks_like_token(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 20 || t.len() > 255 {
+        return false;
+    }
+    const PREFIXES: [&str; 6] = [
+        "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    ];
+    if PREFIXES.iter().any(|p| t.starts_with(p)) {
+        return true;
+    }
+    // 经典 40 位十六进制 token
+    t.len() == 40 && t.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[cfg(windows)]
+mod wincred {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct CredentialW {
+        flags: u32,
+        type_: u32,
+        target_name: *mut u16,
+        comment: *mut u16,
+        last_written: FileTime,
+        credential_blob_size: u32,
+        credential_blob: *mut u8,
+        persist: u32,
+        attribute_count: u32,
+        attributes: *mut core::ffi::c_void,
+        target_alias: *mut u16,
+        user_name: *mut u16,
+    }
+
+    const CRED_TYPE_GENERIC: u32 = 1;
+
+    /// cmdkey 里显示成 `LegacyGeneric:target=git:https://github.com`，
+    /// 实际 TargetName 可能是带前缀的整串，两种都试
+    pub const CANDIDATES: [&str; 5] = [
+        "git:https://github.com",
+        "LegacyGeneric:target=git:https://github.com",
+        "git:https://github.com/",
+        "LegacyGeneric:target=git:https://github.com/",
+        "gh:github.com",
+    ];
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn CredReadW(
+            target_name: *const u16,
+            type_: u32,
+            flags: u32,
+            credential: *mut *mut CredentialW,
+        ) -> i32;
+        fn CredFree(buffer: *mut core::ffi::c_void);
+    }
+
+    pub fn read(target: &str) -> Option<String> {
+        let wide: Vec<u16> = OsStr::new(target)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        let mut p: *mut CredentialW = std::ptr::null_mut();
+        let ok = unsafe { CredReadW(wide.as_ptr(), CRED_TYPE_GENERIC, 0, &mut p) };
+        // CredReadW 返回非 0 才算成功
+        if ok == 0 || p.is_null() {
+            return None;
+        }
+
+        let cred = unsafe { &*p };
+        let size = cred.credential_blob_size as usize;
+        let out = if size == 0 || cred.credential_blob.is_null() {
+            None
+        } else {
+            let bytes = unsafe { std::slice::from_raw_parts(cred.credential_blob, size) };
+            decode(bytes)
+        };
+
+        unsafe { CredFree(p as *mut core::ffi::c_void) };
+        out
+    }
+
+    /// GCM 存的是 UTF-8；也有工具存 UTF-16LE（奇数位全 0），两种都认
+    fn decode(bytes: &[u8]) -> Option<String> {
+        let utf16_shaped = bytes.len() >= 2
+            && bytes.len() % 2 == 0
+            && bytes.iter().skip(1).step_by(2).all(|b| *b == 0);
+
+        let s = if utf16_shaped {
+            let u: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&u).ok()?
+        } else {
+            String::from_utf8(bytes.to_vec()).ok()?
+        };
+
+        let t = s.trim_end_matches('\0').trim().to_string();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
+    }
 }
 
 pub struct Client {

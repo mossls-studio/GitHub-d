@@ -8,14 +8,19 @@
 
 mod api;
 mod app;
+mod cache;
 mod icons;
 mod md;
 mod model;
 mod shot;
+mod state;
 mod theme;
+mod timing;
+mod win;
 
 use eframe::egui::{self, FontFamily};
-use std::sync::Arc;
+use std::sync::mpsc::channel;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 fn setup_fonts(ctx: &egui::Context) {
@@ -36,6 +41,7 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "ui".to_owned());
     }
+    timing::mark("字体：Segoe UI 已读");
 
     // 粗体：单独一族，供标题与强调用
     if let Some(f) = load(r"C:\Windows\Fonts\segoeuib.ttf") {
@@ -56,8 +62,9 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "code".to_owned());
     }
+    timing::mark("字体：Segoe UI Bold + Cascadia Mono 已读");
 
-    // 中文兜底：等线
+    // 中文兜底：等线（16 MB，最大的一块）
     if let Some(f) = load(r"C:\Windows\Fonts\Deng.ttf") {
         fonts.font_data.insert("cjk".to_owned(), f);
         for fam in [
@@ -68,8 +75,10 @@ fn setup_fonts(ctx: &egui::Context) {
             fonts.families.entry(fam).or_default().push("cjk".to_owned());
         }
     }
+    timing::mark("字体：等线已读");
 
     ctx.set_fonts(fonts);
+    timing::mark("字体：set_fonts 完成");
 }
 
 /// 数据层自检：不起窗口，只验证 token、三个 GraphQL 查询与解析
@@ -160,10 +169,18 @@ fn selftest() {
 }
 
 fn main() -> eframe::Result<()> {
+    timing::start();
+    timing::mark("main 入口");
+
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--selftest") {
         selftest();
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--cred-probe") {
+        api::cred_probe();
         return Ok(());
     }
 
@@ -182,6 +199,87 @@ fn main() -> eframe::Result<()> {
         .map(|w| w[1].clone());
     let light = args.iter().any(|a| a == "--light");
 
+    // 关键：取 token + 拉数据在窗口初始化之前就起线程，
+    // 网络耗时和 eframe/winit/glow 的初始化重叠，而不是排队
+    let st = state::load();
+    let cached = cache::load();
+    if cached.is_some() {
+        timing::mark("本地缓存已读");
+    }
+    let prefetch_repo = force_repo
+        .clone()
+        .or_else(|| st.last_repo.clone())
+        .or_else(|| {
+            cached
+                .as_ref()
+                .and_then(|c| c.repos.first().map(|r| r.name_with_owner.clone()))
+        });
+
+    let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    let (tx, rx) = channel();
+    {
+        let tx = tx.clone();
+        let prefetch_repo = prefetch_repo.clone();
+        let ctx_slot = ctx_slot.clone();
+        let wake = move || {
+            if let Some(ctx) = ctx_slot.get() {
+                ctx.request_repaint();
+            }
+        };
+        std::thread::spawn(move || {
+            match api::token_fast() {
+                Ok(tok) => {
+                    timing::mark("token 已拿到");
+                    let client = Arc::new(api::Client::new(tok));
+                    let _ = tx.send(app::Msg::Token(Ok(client.clone())));
+                    wake();
+
+                    // 上次那个仓库的列表和仓库列表并行发，两个请求一起等
+                    if let Some(full) = prefetch_repo {
+                        let mut parts = full.splitn(2, '/');
+                        let owner = parts.next().unwrap_or_default().to_string();
+                        let name = parts.next().unwrap_or_default().to_string();
+                        if !owner.is_empty() && !name.is_empty() {
+                            let _ = tx.send(app::Msg::Prefetch {
+                                repo: full.clone(),
+                            });
+                            wake();
+                            let tx2 = tx.clone();
+                            let c2 = client.clone();
+                            let wake2 = wake.clone();
+                            std::thread::spawn(move || {
+                                let t0 = Instant::now();
+                                let res = c2.items(&owner, &name, true, false);
+                                timing::mark("预取列表请求返回（网络层）");
+                                let _ = tx2.send(app::Msg::Items {
+                                    repo: full,
+                                    filter: 0,
+                                    res,
+                                    ms: t0.elapsed().as_millis(),
+                                });
+                                wake2();
+                            });
+                        }
+                    }
+
+                    let t0 = Instant::now();
+                    let res = client.repos();
+                    timing::mark("仓库列表请求返回（网络层）");
+                    let _ = tx.send(app::Msg::Repos {
+                        res,
+                        ms: t0.elapsed().as_millis(),
+                    });
+                    wake();
+                }
+                Err(e) => {
+                    let _ = tx.send(app::Msg::Token(Err(e)));
+                    wake();
+                }
+            }
+        });
+    }
+    timing::mark("取数线程已启动");
+
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1320.0, 820.0])
@@ -191,17 +289,26 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let cached_for_app = cached.clone();
+    let ctx_slot_for_app = ctx_slot.clone();
     eframe::run_native(
         "github-d",
         opts,
         Box::new(move |cc| {
+            timing::mark("窗口与渲染器已就绪（进入 App 创建）");
             setup_fonts(&cc.egui_ctx);
+            timing::mark("字体已加载");
             Ok(Box::new(app::App::new(
                 cc,
                 shot_path.clone(),
                 shot_delay,
                 force_repo.clone(),
                 light,
+                tx.clone(),
+                rx,
+                st.clone(),
+                cached_for_app.clone(),
+                ctx_slot_for_app.clone(),
             )))
         }),
     )

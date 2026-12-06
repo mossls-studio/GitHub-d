@@ -1,8 +1,9 @@
 //! 数据模型：只保留界面真正要用的字段。
 
+use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Repo {
     pub owner: String,
     pub name: String,
@@ -16,13 +17,13 @@ pub struct Repo {
     pub lang: Option<(String, String)>, // (名称, 颜色)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum ItemKind {
     Issue,
     PullRequest,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum State {
     Open,
     Closed,
@@ -30,13 +31,13 @@ pub enum State {
     Draft,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Label {
     pub name: String,
     pub color: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
     pub kind: ItemKind,
     pub number: u64,
@@ -48,7 +49,7 @@ pub struct Item {
     pub labels: Vec<Label>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ItemsPayload {
     pub items: Vec<Item>,
     pub issue_total: u64,
