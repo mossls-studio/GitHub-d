@@ -13,6 +13,29 @@ pub struct State {
     pub win_size: Option<[f32; 2]>,
     pub win_pos: Option<[f32; 2]>,
     pub maximized: Option<bool>,
+    pub translate: crate::translate::TranslateConfig,
+}
+
+pub fn avatar_cache_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let mut p = std::path::PathBuf::from(base);
+    p.push("github-d");
+    p.push("avatar.bin");
+    Some(p)
+}
+
+pub fn load_avatar_bytes() -> Option<Vec<u8>> {
+    std::fs::read(avatar_cache_path()?).ok()
+}
+
+pub fn save_avatar_bytes(bytes: &[u8]) {
+    let Some(p) = avatar_cache_path() else {
+        return;
+    };
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&p, bytes);
 }
 
 fn read_pair(v: &Value, key: &str) -> Option<[f32; 2]> {
@@ -69,6 +92,10 @@ pub fn load() -> State {
         win_size: read_pair(&v, "win_size"),
         win_pos: read_pair(&v, "win_pos"),
         maximized: v.get("maximized").and_then(|x| x.as_bool()),
+        translate: v
+            .get("translate")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default(),
     }
 }
 
@@ -86,6 +113,7 @@ pub fn save(state: &State) {
         "win_size": state.win_size,
         "win_pos": state.win_pos,
         "maximized": state.maximized,
+        "translate": state.translate,
     });
     let _ = std::fs::write(&p, v.to_string());
 }

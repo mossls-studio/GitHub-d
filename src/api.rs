@@ -15,6 +15,8 @@ const Q_REPOS: &str = r#"
 query {
   viewer {
     login
+    name
+    avatarUrl
     repositories(first: 60, orderBy: {field: PUSHED_AT, direction: DESC},
                  affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
       totalCount
@@ -493,13 +495,17 @@ impl Client {
         }
     }
 
-    /// 一次请求拿完侧栏：登录名 + 仓库列表（含 star / open issue / open PR 计数）
-    pub fn repos(&self) -> Result<(String, Vec<Repo>), String> {
+    /// 一次请求拿完侧栏：登录信息 + 仓库列表（含 star / open issue / open PR 计数）
+    pub fn repos(&self) -> Result<(Viewer, Vec<Repo>), String> {
         let data = self.post(Q_REPOS, json!({}))?;
         if get(&data, &["viewer"]).map(|x| x.is_null()).unwrap_or(true) {
             return Err("拿不到 viewer：token 可能已失效".to_string());
         }
-        let login = gs(&data, &["viewer", "login"]);
+        let viewer = Viewer {
+            login: gs(&data, &["viewer", "login"]),
+            name: gs(&data, &["viewer", "name"]),
+            avatar_url: gs(&data, &["viewer", "avatarUrl"]),
+        };
         let nodes = get(&data, &["viewer", "repositories", "nodes"])
             .and_then(|x| x.as_array())
             .cloned()
@@ -523,7 +529,26 @@ impl Client {
             })
             .collect();
 
-        Ok((login, repos))
+        Ok((viewer, repos))
+    }
+
+    /// 下载用户头像（64px 缩略图）
+    pub fn fetch_avatar(&self, url: &str) -> Result<Vec<u8>, String> {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let sized = format!("{url}{sep}s=64");
+        let resp = self
+            .agent
+            .get(&sized)
+            .set("User-Agent", UA)
+            .call()
+            .map_err(|e| format!("拉取头像失败：{e}"))?;
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        resp.into_reader()
+            .take(512 * 1024)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("读取头像失败：{e}"))?;
+        Ok(bytes)
     }
 
     /// 一次请求拿完列表：issue 与 PR 同屏

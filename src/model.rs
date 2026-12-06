@@ -3,6 +3,15 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Viewer {
+    pub login: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar_url: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Repo {
     pub owner: String,

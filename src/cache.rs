@@ -5,7 +5,7 @@
 //! - `items_cache`：按 `(repo, filter)` 缓存 issue/PR 列表与分页游标
 //! - `detail_cache`：按 `(repo, number)` 缓存已打开过的详情与评论
 
-use crate::model::{Detail, ItemsPayload, PrFile, Repo};
+use crate::model::{Detail, ItemsPayload, PrFile, Repo, Viewer};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -16,12 +16,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[derive(Serialize, Deserialize)]
 struct ReposEntry {
     login: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    avatar_url: String,
     repos: Vec<Repo>,
 }
 
 enum WriteOp {
     Repos {
-        login: String,
+        viewer: Viewer,
         repos: Vec<Repo>,
     },
     Items {
@@ -40,6 +44,11 @@ enum WriteOp {
         etag: Option<String>,
         files: Vec<PrFile>,
     },
+    Translation {
+        k: String,
+        v: String,
+    },
+    ClearTranslations,
 }
 
 pub struct Store {
@@ -94,6 +103,11 @@ fn open_conn(path: &PathBuf) -> Option<Connection> {
              payload TEXT NOT NULL,
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (repo, number)
+         );
+         CREATE TABLE IF NOT EXISTS translations (
+             k TEXT PRIMARY KEY,
+             v TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
          );",
     );
     Some(conn)
@@ -128,8 +142,13 @@ impl Store {
             while let Ok(op) = rx.recv() {
                 let ts = now_ts();
                 match op {
-                    WriteOp::Repos { login, repos } => {
-                        if let Ok(json) = serde_json::to_string(&ReposEntry { login, repos }) {
+                    WriteOp::Repos { viewer, repos } => {
+                        if let Ok(json) = serde_json::to_string(&ReposEntry {
+                            login: viewer.login,
+                            name: viewer.name,
+                            avatar_url: viewer.avatar_url,
+                            repos,
+                        }) {
                             let _ = conn.execute(
                                 "INSERT INTO meta (k, v, updated_at) VALUES ('repos', ?1, ?2)
                                  ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
@@ -177,6 +196,16 @@ impl Store {
                             );
                         }
                     }
+                    WriteOp::Translation { k, v } => {
+                        let _ = conn.execute(
+                            "INSERT INTO translations (k, v, updated_at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
+                            params![k, v, ts],
+                        );
+                    }
+                    WriteOp::ClearTranslations => {
+                        let _ = conn.execute("DELETE FROM translations", []);
+                    }
                 }
             }
         });
@@ -187,7 +216,7 @@ impl Store {
         }
     }
 
-    pub fn load_repos(&self) -> Option<(String, Vec<Repo>)> {
+    pub fn load_repos(&self) -> Option<(Viewer, Vec<Repo>)> {
         let guard = self.reader.lock().ok()?;
         let conn = guard.as_ref()?;
         let json: String = conn
@@ -197,7 +226,14 @@ impl Store {
         if entry.repos.is_empty() {
             return None;
         }
-        Some((entry.login, entry.repos))
+        Some((
+            Viewer {
+                login: entry.login,
+                name: entry.name,
+                avatar_url: entry.avatar_url,
+            },
+            entry.repos,
+        ))
     }
 
     pub fn load_items(&self, repo: &str, filter: u8) -> Option<ItemsPayload> {
@@ -226,12 +262,12 @@ impl Store {
         serde_json::from_str(&json).ok()
     }
 
-    pub fn save_repos(&self, login: String, repos: Vec<Repo>) {
+    pub fn save_repos(&self, viewer: Viewer, repos: Vec<Repo>) {
         if repos.is_empty() {
             return;
         }
         if let Some(tx) = &self.writer {
-            let _ = tx.send(WriteOp::Repos { login, repos });
+            let _ = tx.send(WriteOp::Repos { viewer, repos });
         }
     }
 
@@ -292,6 +328,27 @@ impl Store {
                 etag,
                 files,
             });
+        }
+    }
+
+    pub fn load_translation(&self, k: &str) -> Option<String> {
+        let guard = self.reader.lock().ok()?;
+        let conn = guard.as_ref()?;
+        conn.query_row("SELECT v FROM translations WHERE k = ?1", params![k], |r| {
+            r.get(0)
+        })
+        .ok()
+    }
+
+    pub fn save_translation(&self, k: String, v: String) {
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::Translation { k, v });
+        }
+    }
+
+    pub fn clear_translations(&self) {
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::ClearTranslations);
         }
     }
 }

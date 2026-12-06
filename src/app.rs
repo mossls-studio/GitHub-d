@@ -11,7 +11,8 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Painter,
     Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui,
 };
-use std::sync::mpsc::{Receiver, Sender};
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ pub enum Msg {
         repo: String,
     },
     Repos {
-        res: Result<(String, Vec<Repo>), String>,
+        res: Result<(Viewer, Vec<Repo>), String>,
         ms: u128,
     },
     Items {
@@ -95,6 +96,15 @@ pub enum Msg {
         res: Result<Vec<Label>, String>,
         ms: u128,
     },
+    Avatar(Result<Vec<u8>, String>),
+    Translated {
+        key: String,
+        text: String,
+    },
+    TranslateTest {
+        res: Result<String, String>,
+        ms: u128,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,6 +141,22 @@ pub struct App {
     theme: Theme,
 
     login: String,
+    viewer: Viewer,
+    github_logo: Option<egui::TextureHandle>,
+    avatar_tex: Option<egui::TextureHandle>,
+    avatar_loading: bool,
+    profile_menu_open: bool,
+    profile_btn_rect: Option<Rect>,
+
+    translate_modal_open: bool,
+    translator: Arc<crate::translate::Translator>,
+    trans_tx: Sender<(String, crate::translate::TranslateConfig, String)>,
+    trans_mem: HashMap<String, String>,
+    trans_pending: HashSet<String>,
+    trans_test_input: String,
+    trans_test_output: Option<String>,
+    trans_test_err: Option<String>,
+    trans_test_loading: bool,
     repos: Vec<Repo>,
     repos_loading: bool,
     repos_error: Option<String>,
@@ -227,7 +253,7 @@ impl App {
         rx: Receiver<Msg>,
         state: crate::state::State,
         store: Arc<crate::cache::Store>,
-        cached_repos: Option<(String, Vec<Repo>)>,
+        cached_repos: Option<(Viewer, Vec<Repo>)>,
         cached_items: Option<ItemsPayload>,
         prefetch_repo: Option<String>,
         ctx_slot: Arc<OnceLock<egui::Context>>,
@@ -246,6 +272,34 @@ impl App {
         win.set_cloak(true);
         crate::timing::mark("App::new 主题已应用");
 
+        let github_logo = load_texture_from_bytes(
+            &ctx,
+            "github_logo",
+            include_bytes!("../assets/github-mark.png"),
+        );
+        let avatar_tex = crate::state::load_avatar_bytes()
+            .and_then(|b| load_texture_from_bytes(&ctx, "user_avatar", &b));
+
+        let translator = Arc::new(crate::translate::Translator::new());
+        let (trans_tx, trans_rx) =
+            channel::<(String, crate::translate::TranslateConfig, String)>();
+        {
+            let translator = translator.clone();
+            let msg_tx = tx.clone();
+            let wakeup_ctx = ctx.clone();
+            std::thread::spawn(move || {
+                while let Ok((key, cfg, text)) = trans_rx.recv() {
+                    if let Ok(translated) = translator.translate(&cfg, &text) {
+                        let _ = msg_tx.send(Msg::Translated {
+                            key,
+                            text: translated,
+                        });
+                        wakeup_ctx.request_repaint();
+                    }
+                }
+            });
+        }
+
         let mut app = Self {
             ctx,
             tx,
@@ -253,6 +307,21 @@ impl App {
             client: None,
             theme,
             login: String::new(),
+            viewer: Viewer::default(),
+            github_logo,
+            avatar_tex,
+            avatar_loading: false,
+            profile_menu_open: false,
+            profile_btn_rect: None,
+            translate_modal_open: false,
+            translator,
+            trans_tx,
+            trans_mem: HashMap::new(),
+            trans_pending: HashSet::new(),
+            trans_test_input: "Fast native GitHub desktop client built with Rust and egui.".to_string(),
+            trans_test_output: None,
+            trans_test_err: None,
+            trans_test_loading: false,
             repos: Vec::new(),
             repos_loading: true,
             repos_error: None,
@@ -327,9 +396,10 @@ impl App {
             last_win_save: Instant::now(),
         };
 
-        if let Some((login, repos)) = cached_repos {
+        if let Some((viewer, repos)) = cached_repos {
             if !repos.is_empty() {
-                app.login = login;
+                app.login = viewer.login.clone();
+                app.viewer = viewer;
                 app.repos = repos;
                 let idx = match app.force_repo.clone() {
                     Some(fr) => app.force_select(&fr),
@@ -388,14 +458,18 @@ impl App {
                 self.last_ms = Some(ms);
                 crate::timing::mark("仓库列表已到达（界面收到）");
                 match res {
-                    Ok((login, repos)) => {
-                        self.login = login;
+                    Ok((viewer, repos)) => {
+                        self.login = viewer.login.clone();
+                        self.viewer = viewer.clone();
                         self.repos_error = None;
                         self.status = format!(
                             "{} 个仓库 · {} ms · 1 次 GraphQL 请求",
                             repos.len(),
                             ms
                         );
+                        if !viewer.avatar_url.is_empty() && !self.avatar_loading {
+                            self.request_avatar(viewer.avatar_url.clone());
+                        }
                         let prev_full = self
                             .selected_repo
                             .and_then(|i| self.repos.get(i))
@@ -443,7 +517,7 @@ impl App {
                             self.selected_repo = None;
                         }
                         self.store
-                            .save_repos(self.login.clone(), self.repos.clone());
+                            .save_repos(self.viewer.clone(), self.repos.clone());
                     }
                     Err(e) => {
                         self.repos_error = Some(e.clone());
@@ -812,6 +886,32 @@ impl App {
                     Err(e) => {
                         self.label_error = Some(e.clone());
                         self.status = e;
+                    }
+                }
+            }
+            Msg::Avatar(res) => {
+                self.avatar_loading = false;
+                if let Ok(bytes) = res {
+                    if let Some(tex) = load_texture_from_bytes(&self.ctx, "user_avatar", &bytes) {
+                        self.avatar_tex = Some(tex);
+                        crate::state::save_avatar_bytes(&bytes);
+                    }
+                }
+            }
+            Msg::Translated { key, text } => {
+                self.trans_pending.remove(&key);
+                self.store.save_translation(key.clone(), text.clone());
+                self.trans_mem.insert(key, text);
+            }
+            Msg::TranslateTest { res, ms } => {
+                self.trans_test_loading = false;
+                match res {
+                    Ok(txt) => {
+                        self.trans_test_err = None;
+                        self.trans_test_output = Some(format!("{txt}  （{ms} ms）"));
+                    }
+                    Err(e) => {
+                        self.trans_test_err = Some(e);
                     }
                 }
             }
@@ -1317,6 +1417,70 @@ impl App {
         });
     }
 
+    fn request_avatar(&mut self, url: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.avatar_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.fetch_avatar(&url);
+            let _ = tx.send(Msg::Avatar(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_translate_test(&mut self) {
+        let text = self.trans_test_input.trim().to_string();
+        if text.is_empty() || self.trans_test_loading {
+            return;
+        }
+        self.trans_test_loading = true;
+        self.trans_test_err = None;
+        self.trans_test_output = None;
+        let cfg = self.state.translate.clone();
+        let translator = self.translator.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = translator.translate(&cfg, &text);
+            let _ = tx.send(Msg::TranslateTest {
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn lookup_or_queue_tr(&mut self, text: &str) -> Option<String> {
+        let cfg = &self.state.translate;
+        if !cfg.enabled || !crate::translate::needs_translate(text, &cfg.target_lang) {
+            return None;
+        }
+        let key = crate::translate::cache_key(&cfg.target_lang, text);
+        if let Some(v) = self.trans_mem.get(&key) {
+            return Some(v.clone());
+        }
+        if let Some(v) = self.store.load_translation(&key) {
+            self.trans_mem.insert(key, v.clone());
+            return Some(v);
+        }
+        if !self.trans_pending.contains(&key) {
+            self.trans_pending.insert(key.clone());
+            let _ = self
+                .trans_tx
+                .send((key, cfg.clone(), text.to_string()));
+        }
+        None
+    }
+
+    fn clear_translations(&mut self) {
+        self.trans_mem.clear();
+        self.trans_pending.clear();
+        self.store.clear_translations();
+        self.status = "已清空本地翻译缓存".to_string();
+    }
+
     /// `--repo owner/name`：选中指定仓库；不在列表里就临时插一条（用于截图自查公开仓库）
     fn force_select(&mut self, full: &str) -> usize {
         let lower = full.to_lowercase();
@@ -1498,9 +1662,10 @@ impl App {
 
     fn header(&mut self, ui: &mut Ui, t: &Theme) {
         let mut want_refresh = false;
-        let mut want_theme = false;
         let mut want_view: Option<MainView> = None;
         let mut want_jump: Option<String> = None;
+        let mut want_toggle_profile = false;
+        let mut want_open_translate = false;
 
         let unread_count = self.notifications.iter().filter(|n| n.unread).count();
 
@@ -1510,11 +1675,16 @@ impl App {
             .frame(Frame::new().fill(t.bg_muted).inner_margin(Margin::symmetric(14, 8)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // 标记
-                    let (rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
-                    let p = ui.painter_at(rect);
-                    p.circle_filled(rect.center(), 11.0, t.fg_default);
-                    p.circle_filled(rect.center() + vec2(0.0, 3.5), 5.0, t.bg_muted);
+                    // GitHub 官方标志
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                    if let Some(tex) = &self.github_logo {
+                        egui::Image::new((tex.id(), vec2(24.0, 24.0)))
+                            .tint(t.fg_default)
+                            .paint_at(ui, logo_rect);
+                    } else {
+                        ui.painter_at(logo_rect)
+                            .circle_filled(logo_rect.center(), 11.0, t.fg_default);
+                    }
 
                     ui.label(
                         RichText::new("GitHub-d")
@@ -1544,7 +1714,7 @@ impl App {
                     let jump_resp = ui.add(
                         TextEdit::singleline(&mut self.jump_input)
                             .hint_text("直达 owner/repo (Ctrl+K)")
-                            .desired_width(165.0),
+                            .desired_width(150.0),
                     );
                     if self.focus_jump {
                         jump_resp.request_focus();
@@ -1559,26 +1729,57 @@ impl App {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primer_button(
-                            ui,
-                            match t.mode {
-                                Mode::Dark => "浅色",
-                                Mode::Light => "深色",
-                            },
-                            t,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            want_theme = true;
+                        // 个人头像按钮（点击展开类似 GitHub 网页版的账号菜单）
+                        let (av_rect, av_resp) =
+                            ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                        self.profile_btn_rect = Some(av_rect);
+                        let av_p = ui.painter_at(av_rect);
+                        if let Some(tex) = &self.avatar_tex {
+                            egui::Image::new((tex.id(), vec2(28.0, 28.0)))
+                                .corner_radius(CornerRadius::same(14))
+                                .paint_at(ui, av_rect);
+                        } else {
+                            avatar(
+                                &av_p,
+                                av_rect.center(),
+                                14.0,
+                                if self.login.is_empty() {
+                                    "G"
+                                } else {
+                                    &self.login
+                                },
+                                t,
+                            );
                         }
+                        let ring_col = if self.profile_menu_open || av_resp.hovered() {
+                            t.accent_emphasis
+                        } else {
+                            t.border_default
+                        };
+                        av_p.circle_stroke(av_rect.center(), 13.5, Stroke::new(1.2, ring_col));
+                        if av_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if av_resp.clicked() {
+                            want_toggle_profile = true;
+                        }
+
+                        if chip_button(ui, "译", self.state.translate.enabled, t)
+                            .on_hover_text("全局内容翻译设置")
+                            .clicked()
+                        {
+                            want_open_translate = true;
+                        }
+
                         if primer_button_icon(ui, "刷新", Some(icons::refresh), t, true).clicked() {
                             want_refresh = true;
                         }
+
+                        let filter_w = (ui.available_width() - 28.0).clamp(110.0, 175.0);
                         ui.add(
                             TextEdit::singleline(&mut self.item_filter)
                                 .hint_text("筛选标题 / 作者 / #号")
-                                .desired_width(175.0),
+                                .desired_width(filter_w),
                         );
                         let (r, _) =
                             ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
@@ -1587,9 +1788,17 @@ impl App {
                 });
             });
 
+        if want_toggle_profile {
+            self.profile_menu_open = !self.profile_menu_open;
+        }
+        if want_open_translate {
+            self.translate_modal_open = !self.translate_modal_open;
+            self.profile_menu_open = false;
+        }
         if let Some(v) = want_view {
             self.view = v;
             self.detail_wide = false;
+            self.profile_menu_open = false;
             if v == MainView::Notifications && self.notifications.is_empty() && !self.notif_loading
             {
                 self.request_notifications();
@@ -1598,9 +1807,6 @@ impl App {
         if let Some(full) = want_jump {
             self.jump_input.clear();
             self.open_external_repo(&full);
-        }
-        if want_theme {
-            self.toggle_theme();
         }
         if want_refresh {
             match self.view {
@@ -1674,17 +1880,35 @@ impl App {
                     .collect();
 
                 let selected = self.selected_repo;
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show_rows(ui, REPO_ROW_H, filtered.len(), |ui, range| {
-                        for i in range {
-                            let idx = filtered[i];
-                            let repo = &self.repos[idx];
-                            if draw_repo_row(ui, repo, selected == Some(idx), t).clicked() {
-                                clicked = Some(idx);
+                    let tr_names: Vec<Option<String>> = if self.state.translate.enabled
+                        && self.state.translate.repo_name
+                    {
+                        filtered
+                            .iter()
+                            .map(|&idx| {
+                                let name = self.repos[idx].name.clone();
+                                self.lookup_or_queue_tr(&name)
+                            })
+                            .collect()
+                    } else {
+                        vec![None; filtered.len()]
+                    };
+                    let bilingual = self.state.translate.bilingual;
+
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show_rows(ui, REPO_ROW_H, filtered.len(), |ui, range| {
+                            for i in range {
+                                let idx = filtered[i];
+                                let repo = &self.repos[idx];
+                                let tr_name = tr_names.get(i).and_then(|x| x.as_deref());
+                                if draw_repo_row(ui, repo, selected == Some(idx), tr_name, bilingual, t)
+                                    .clicked()
+                                {
+                                    clicked = Some(idx);
+                                }
                             }
-                        }
-                    });
+                        });
 
                 let r = ui.max_rect();
                 ui.painter()
@@ -1707,8 +1931,36 @@ impl App {
                 return;
             }
 
+            if let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)).cloned() {
+                if !repo.description.trim().is_empty() {
+                    let desc_tr = if self.state.translate.enabled && self.state.translate.repo_desc
+                    {
+                        self.lookup_or_queue_tr(&repo.description)
+                    } else {
+                        None
+                    };
+                    let shown = match desc_tr {
+                        Some(tr) if self.state.translate.bilingual => {
+                            format!("{tr}  ·  {}", repo.description)
+                        }
+                        Some(tr) => tr,
+                        None => repo.description.clone(),
+                    };
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(16, 4))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(shown).font(prop(12.0)).color(t.fg_muted),
+                                )
+                                .truncate(),
+                            );
+                        });
+                }
+            }
+
             // 标签页
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
                 if tab_button(ui, "Issues", self.items.issue_total, self.tab == Tab::Issues, t)
@@ -1850,19 +2102,31 @@ impl App {
                 ),
             };
             let mut want_more = false;
-            let footer_h = if has_next || self.items_loading_more { 40.0 } else { 0.0 };
+            let footer_h = if has_next || self.items_loading_more { 48.0 } else { 0.0 };
             let list_h = (ui.available_height() - footer_h).max(120.0);
 
+            let visible_owned: Vec<Item> = visible.into_iter().cloned().collect();
+            let tr_titles: Vec<Option<String>> =
+                if self.state.translate.enabled && self.state.translate.item_title {
+                    visible_owned
+                        .iter()
+                        .map(|it| self.lookup_or_queue_tr(&it.title))
+                        .collect()
+                } else {
+                    vec![None; visible_owned.len()]
+                };
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), list_h),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .show_rows(ui, ITEM_ROW_H, visible.len(), |ui, range| {
+                        .show_rows(ui, ITEM_ROW_H, visible_owned.len(), |ui, range| {
                             for i in range {
-                                let it = visible[i];
-                                if draw_item_row(ui, it, selected == Some(it.number), t).clicked()
+                                let it = &visible_owned[i];
+                                let tr_title = tr_titles.get(i).and_then(|x| x.as_deref());
+                                if draw_item_row(ui, it, selected == Some(it.number), tr_title, t)
+                                    .clicked()
                                 {
                                     clicked_item = Some(it.number);
                                 }
@@ -1872,24 +2136,26 @@ impl App {
             );
 
             if has_next || self.items_loading_more {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new(format!("已加载 {} / {} 条", loaded_for_tab, total_for_tab))
-                            .font(prop(12.0))
-                            .color(t.fg_muted),
-                    );
-                    ui.add_space(10.0);
-                    let label = if self.items_loading_more {
-                        "加载中…"
-                    } else {
-                        "加载更多"
-                    };
-                    if primer_button(ui, label, t, false).clicked() && !self.items_loading_more {
-                        want_more = true;
-                    }
-                });
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("已加载 {} / {} 条", loaded_for_tab, total_for_tab))
+                                    .font(prop(12.0))
+                                    .color(t.fg_muted),
+                            );
+                            ui.add_space(10.0);
+                            let label = if self.items_loading_more {
+                                "加载中…"
+                            } else {
+                                "加载更多"
+                            };
+                            if primer_button(ui, label, t, false).clicked() && !self.items_loading_more {
+                                want_more = true;
+                            }
+                        });
+                    });
             }
             if want_more {
                 self.request_more();
@@ -2225,15 +2491,25 @@ impl App {
             });
         } else {
             egui::Panel::right("detail")
-                .default_size(460.0)
-                .min_size(320.0)
+                .default_size(480.0)
+                .min_size(360.0)
                 .max_size(900.0)
                 .show_separator_line(false)
-                .frame(Frame::new().fill(t.bg_default).inner_margin(Margin::ZERO))
+                .frame(
+                    Frame::new().fill(t.bg_default).inner_margin(Margin {
+                        left: 1,
+                        right: 0,
+                        top: 0,
+                        bottom: 0,
+                    }),
+                )
                 .show(ui, |ui| {
                     let r = ui.max_rect();
-                    ui.painter()
-                        .vline(r.left(), r.y_range(), Stroke::new(1.0, t.border_default));
+                    ui.painter().vline(
+                        r.left() + 0.5,
+                        r.y_range(),
+                        Stroke::new(1.0, t.border_default),
+                    );
                     self.detail_panel_body(ui, t);
                 });
         }
@@ -2249,63 +2525,87 @@ impl App {
         let mut want_save_labels: Option<u64> = None;
         let mut want_retry_detail: Option<u64> = None;
 
+        // 预先提取或入队详情译文，避免下面借用 self.detail 时发生冲突
+        let tr_title = if self.state.translate.enabled && self.state.translate.item_title {
+            self.detail
+                .as_ref()
+                .map(|d| d.title.clone())
+                .and_then(|txt| self.lookup_or_queue_tr(&txt))
+        } else {
+            None
+        };
+        let (tr_body, tr_comments): (Option<String>, Vec<Option<String>>) =
+            if self.state.translate.enabled && self.state.translate.item_body {
+                if let Some(d) = self.detail.clone() {
+                    let b = self.lookup_or_queue_tr(&d.body);
+                    let cs = d
+                        .comments
+                        .iter()
+                        .map(|c| self.lookup_or_queue_tr(&c.body))
+                        .collect();
+                    (b, cs)
+                } else {
+                    (None, Vec::new())
+                }
+            } else {
+                (None, Vec::new())
+            };
+        let bilingual = self.state.translate.bilingual;
+
         Frame::new()
-            .inner_margin(Margin::symmetric(18, 12))
+            .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if primer_button(ui, "关闭", t, false).clicked() {
+                    if compact_button(ui, "关闭", t, false).clicked() {
                         want_close = true;
                     }
                     if let Some(d) = &self.detail {
                         if d.kind == ItemKind::PullRequest {
-                            ui.add_space(6.0);
-                            if chip_button(
+                            if compact_button(
                                 ui,
                                 "对话",
-                                self.detail_tab == DetailTab::Conversation,
                                 t,
+                                self.detail_tab == DetailTab::Conversation,
                             )
                             .clicked()
                             {
                                 want_tab = Some(DetailTab::Conversation);
                             }
                             let files_label = if d.changed_files > 0 {
-                                format!("文件变更 ({})", d.changed_files)
+                                format!("文件 ({})", d.changed_files)
                             } else {
-                                "文件变更".to_string()
+                                "文件".to_string()
                             };
-                            if chip_button(
+                            if compact_button(
                                 ui,
                                 &files_label,
-                                self.detail_tab == DetailTab::Files,
                                 t,
+                                self.detail_tab == DetailTab::Files,
                             )
                             .clicked()
                             {
                                 want_tab = Some(DetailTab::Files);
                             }
                         }
-                        ui.add_space(6.0);
                         let wide_label = if self.detail_wide { "还原" } else { "宽屏" };
-                        if primer_button(ui, wide_label, t, false).clicked() {
+                        if compact_button(ui, wide_label, t, false).clicked() {
                             want_wide = Some(!self.detail_wide);
                         }
 
                         if d.state != State::Merged {
-                            ui.add_space(4.0);
                             let target_open = d.state == State::Closed;
                             if self.state_submitting {
-                                let _ = primer_button(ui, "处理中…", t, false);
+                                let _ = compact_button(ui, "处理中…", t, false);
                             } else if self.state_confirm {
                                 let confirm_txt = if target_open {
                                     "确认重开"
                                 } else {
                                     "确认关闭"
                                 };
-                                if primer_button(ui, confirm_txt, t, true).clicked() {
+                                if compact_button(ui, confirm_txt, t, true).clicked() {
                                     want_set_state = Some((d.number, target_open));
                                 }
-                                if primer_button(ui, "取消", t, false).clicked() {
+                                if compact_button(ui, "取消", t, false).clicked() {
                                     self.state_confirm = false;
                                 }
                             } else {
@@ -2314,24 +2614,22 @@ impl App {
                                     (ItemKind::Issue, false) => "关闭 Issue",
                                     (ItemKind::PullRequest, false) => "关闭 PR",
                                 };
-                                if primer_button(ui, action_txt, t, false).clicked() {
+                                if compact_button(ui, action_txt, t, false).clicked() {
                                     self.state_confirm = true;
                                 }
                             }
                         }
                     }
                     if let Some(url) = self.current_item_url() {
-                        ui.add_space(4.0);
-                        if primer_button(ui, "浏览器", t, false).clicked() {
+                        if compact_button(ui, "浏览器", t, false).clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
                         }
-                        if primer_button(ui, "复制链接", t, false).clicked() {
+                        if compact_button(ui, "复制链接", t, false).clicked() {
                             ui.ctx().copy_text(url);
                             self.status = "已复制链接到剪贴板".to_string();
                         }
                     }
                     if self.detail_loading || self.pr_files_loading {
-                        ui.add_space(4.0);
                         let (r, _) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
                         icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
                     }
@@ -2423,6 +2721,7 @@ impl App {
                             };
 
                             // 标题
+                            let shown_title = tr_title.as_deref().unwrap_or(&d.title);
                             ui.horizontal(|ui| {
                                 let (r, _) =
                                     ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
@@ -2436,13 +2735,23 @@ impl App {
                                 );
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&d.title)
+                                        RichText::new(shown_title)
                                             .font(bold(16.0))
                                             .color(t.fg_default),
                                     )
                                     .wrap(),
                                 );
                             });
+                            if tr_title.is_some() && bilingual {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&d.title)
+                                            .font(prop(12.0))
+                                            .color(t.fg_subtle),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             ui.add_space(4.0);
 
                             let meta = format!(
@@ -2622,6 +2931,14 @@ impl App {
                                         .font(prop(13.0))
                                         .color(t.fg_subtle),
                                 );
+                            } else if let Some(tr) = &tr_body {
+                                md::render(ui, tr, t);
+                                if bilingual {
+                                    ui.add_space(8.0);
+                                    ui.collapsing("查看原文", |ui| {
+                                        md::render(ui, &d.body, t);
+                                    });
+                                }
                             } else {
                                 md::render(ui, &d.body, t);
                             }
@@ -2640,7 +2957,8 @@ impl App {
                             );
                             ui.add_space(8.0);
 
-                            for c in &d.comments {
+                            for (ci, c) in d.comments.iter().enumerate() {
+                                let c_tr = tr_comments.get(ci).and_then(|x| x.as_deref());
                                 Frame::new()
                                     .fill(t.bg_default)
                                     .stroke(Stroke::new(1.0, t.border_default))
@@ -2671,7 +2989,17 @@ impl App {
                                             );
                                         });
                                         ui.add_space(6.0);
-                                        md::render(ui, &c.body, t);
+                                        if let Some(tr) = c_tr {
+                                            md::render(ui, tr, t);
+                                            if bilingual {
+                                                ui.add_space(4.0);
+                                                ui.collapsing("原文", |ui| {
+                                                    md::render(ui, &c.body, t);
+                                                });
+                                            }
+                                        } else {
+                                            md::render(ui, &c.body, t);
+                                        }
                                     });
                                 ui.add_space(8.0);
                             }
@@ -2795,6 +3123,376 @@ impl App {
         }
         if let Some(wide) = want_wide {
             self.detail_wide = wide;
+        }
+    }
+
+    fn profile_menu(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.profile_menu_open {
+            return;
+        }
+        let anchor = self
+            .profile_btn_rect
+            .map(|r| pos2((r.right() - 236.0).max(12.0), r.bottom() + 6.0))
+            .unwrap_or_else(|| pos2(ctx.content_rect().right() - 248.0, 56.0));
+        let login = if self.login.is_empty() {
+            "GitHub 用户".to_string()
+        } else {
+            self.login.clone()
+        };
+        let display_name = if self.viewer.name.trim().is_empty() {
+            "个人账户".to_string()
+        } else {
+            self.viewer.name.clone()
+        };
+
+        let mut close_menu = false;
+        let mut open_url: Option<String> = None;
+        let mut want_repo_view = false;
+        let mut want_translate_modal = false;
+        let mut want_toggle_theme = false;
+        let mut want_refresh = false;
+
+        let area_resp = egui::Area::new(egui::Id::unique("profile_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(t.bg_overlay)
+                    .stroke(Stroke::new(1.0, t.border_default))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(8, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(220.0);
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                            if let Some(tex) = &self.avatar_tex {
+                                egui::Image::new((tex.id(), vec2(32.0, 32.0)))
+                                    .corner_radius(CornerRadius::same(16))
+                                    .paint_at(ui, r);
+                            } else {
+                                avatar(&ui.painter_at(r), r.center(), 16.0, &login, t);
+                            }
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&login).font(bold(13.0)).color(t.fg_default));
+                                ui.label(
+                                    RichText::new(&display_name)
+                                        .font(prop(11.5))
+                                        .color(t.fg_muted),
+                                );
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let sep = |ui: &mut Ui| {
+                            ui.add_space(4.0);
+                            let y = ui.cursor().top();
+                            let xr = ui.available_rect_before_wrap().x_range();
+                            ui.painter().hline(xr, y, Stroke::new(1.0, t.border_muted));
+                            ui.add_space(4.0);
+                        };
+                        let menu_item = |ui: &mut Ui, label: &str| -> bool {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 28.0),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(6), t.bg_muted);
+                            }
+                            ui.painter().text(
+                                pos2(rect.left() + 10.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                prop(12.5),
+                                t.fg_default,
+                            );
+                            resp.clicked()
+                        };
+
+                        sep(ui);
+                        if !self.login.is_empty() {
+                            if menu_item(ui, "个人资料") {
+                                open_url = Some(format!("https://github.com/{}", self.login));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "存储库") {
+                                want_repo_view = true;
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "星星 (Stars)") {
+                                open_url =
+                                    Some(format!("https://github.com/{}?tab=stars", self.login));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "Gists") {
+                                open_url = Some(format!("https://gist.github.com/{}", self.login));
+                                close_menu = true;
+                            }
+                            if menu_item(ui, "组织") {
+                                open_url = Some(
+                                    "https://github.com/settings/organizations".to_string(),
+                                );
+                                close_menu = true;
+                            }
+                            sep(ui);
+                        }
+                        if menu_item(ui, "全局翻译设置…") {
+                            want_translate_modal = true;
+                            close_menu = true;
+                        }
+                        let theme_txt = match t.mode {
+                            Mode::Dark => "外观：切换为浅色",
+                            Mode::Light => "外观：切换为深色",
+                        };
+                        if menu_item(ui, theme_txt) {
+                            want_toggle_theme = true;
+                            close_menu = true;
+                        }
+                        if menu_item(ui, "刷新全部数据") {
+                            want_refresh = true;
+                            close_menu = true;
+                        }
+                        sep(ui);
+                        if menu_item(ui, "GitHub 网页设置") {
+                            open_url = Some("https://github.com/settings/profile".to_string());
+                            close_menu = true;
+                        }
+                    });
+            });
+
+        if area_resp.response.clicked_elsewhere()
+            && !self
+                .profile_btn_rect
+                .map(|r| {
+                    ctx.pointer_latest_pos()
+                        .map(|p| r.contains(p))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        {
+            close_menu = true;
+        }
+        if close_menu {
+            self.profile_menu_open = false;
+        }
+        if let Some(u) = open_url {
+            ctx.open_url(egui::OpenUrl::new_tab(u));
+        }
+        if want_repo_view {
+            self.view = MainView::Repo;
+            self.detail_wide = false;
+        }
+        if want_translate_modal {
+            self.translate_modal_open = true;
+        }
+        if want_toggle_theme {
+            self.toggle_theme();
+        }
+        if want_refresh {
+            self.refresh_all();
+        }
+    }
+
+    fn translate_modal(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.translate_modal_open {
+            return;
+        }
+        let mut changed = false;
+        let mut want_test = false;
+        let mut want_clear = false;
+        let mut want_close = false;
+
+        egui::Window::new("全局内容翻译设置")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("仅翻译 GitHub 仓库、Issue、PR、评论内容；本软件 UI 文本保持原样。")
+                        .font(prop(12.0))
+                        .color(t.fg_muted),
+                );
+                ui.add_space(8.0);
+
+                if ui
+                    .checkbox(&mut self.state.translate.enabled, "启用全局内容翻译")
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("翻译引擎：").font(prop(12.5)).color(t.fg_default));
+                    if chip_button(
+                        ui,
+                        "Google 翻译（免 Key）",
+                        self.state.translate.provider == crate::translate::Provider::Google,
+                        t,
+                    )
+                    .clicked()
+                    {
+                        self.state.translate.provider = crate::translate::Provider::Google;
+                        changed = true;
+                    }
+                    if chip_button(
+                        ui,
+                        "微软翻译（Edge / Azure）",
+                        self.state.translate.provider == crate::translate::Provider::Microsoft,
+                        t,
+                    )
+                    .clicked()
+                    {
+                        self.state.translate.provider = crate::translate::Provider::Microsoft;
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("目标语言：").font(prop(12.5)).color(t.fg_default));
+                    for (label, code) in [
+                        ("简体中文", "zh-CN"),
+                        ("繁體中文", "zh-TW"),
+                        ("English", "en"),
+                        ("日本語", "ja"),
+                    ] {
+                        if chip_button(ui, label, self.state.translate.target_lang == code, t)
+                            .clicked()
+                        {
+                            self.state.translate.target_lang = code.to_string();
+                            self.trans_mem.clear();
+                            self.trans_pending.clear();
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+
+                ui.label(RichText::new("翻译范围过滤：").font(bold(12.5)).color(t.fg_default));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .checkbox(&mut self.state.translate.repo_name, "项目名称")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.state.translate.repo_desc, "项目说明")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.state.translate.item_title, "Issue / PR 标题")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(&mut self.state.translate.item_body, "正文与评论")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                if ui
+                    .checkbox(&mut self.state.translate.bilingual, "双语对照显示（保留原文）")
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if self.state.translate.provider == crate::translate::Provider::Microsoft {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("微软 API Key（可选，留空则自动使用免 Key Edge 通道）：")
+                            .font(prop(11.5))
+                            .color(t.fg_muted),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.state.translate.azure_key)
+                                    .password(true)
+                                    .hint_text("Azure Translator Key（可留空）")
+                                    .desired_width(240.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                TextEdit::singleline(&mut self.state.translate.azure_region)
+                                    .hint_text("Region，如 eastasia")
+                                    .desired_width(140.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(t.bg_muted)
+                    .stroke(Stroke::new(1.0, t.border_default))
+                    .corner_radius(6)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut self.trans_test_input)
+                                    .desired_width(310.0),
+                            );
+                            let test_lbl = if self.trans_test_loading {
+                                "测试中…"
+                            } else {
+                                "测试翻译"
+                            };
+                            if compact_button(ui, test_lbl, t, true).clicked()
+                                && !self.trans_test_loading
+                            {
+                                want_test = true;
+                            }
+                        });
+                        if let Some(out) = &self.trans_test_output {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(out).font(prop(12.0)).color(t.success));
+                        }
+                        if let Some(err) = &self.trans_test_err {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(err).font(prop(12.0)).color(t.danger));
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primer_button(ui, "清空翻译缓存", t, false).clicked() {
+                        want_clear = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primer_button(ui, "关闭", t, false).clicked() {
+                            want_close = true;
+                        }
+                    });
+                });
+            });
+
+        if changed {
+            crate::state::save(&self.state);
+        }
+        if want_test {
+            self.request_translate_test();
+        }
+        if want_clear {
+            self.clear_translations();
+        }
+        if want_close {
+            self.translate_modal_open = false;
         }
     }
 
@@ -3027,7 +3725,11 @@ impl eframe::App for App {
             self.focus_jump = true;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.new_issue_open {
+            if self.profile_menu_open {
+                self.profile_menu_open = false;
+            } else if self.translate_modal_open {
+                self.translate_modal_open = false;
+            } else if self.new_issue_open {
                 self.new_issue_open = false;
                 self.new_issue_error = None;
             } else if self.label_editor_open {
@@ -3097,6 +3799,8 @@ impl eframe::App for App {
             }
         }
         self.new_issue_modal(ui.ctx(), &t);
+        self.translate_modal(ui.ctx(), &t);
+        self.profile_menu(ui.ctx(), &t);
     }
 }
 
@@ -3155,7 +3859,7 @@ fn primer_button_icon(
     };
 
     p.rect_filled(rect, CornerRadius::same(6), bg);
-    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Middle);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
 
     let content_w = galley.size().x + icon_w;
     let x0 = rect.center().x - content_w / 2.0;
@@ -3198,7 +3902,7 @@ fn chip_button(ui: &mut Ui, label: &str, selected: bool, t: &Theme) -> egui::Res
                 t.border_default
             },
         ),
-        StrokeKind::Middle,
+        StrokeKind::Inside,
     );
     p.text(
         rect.center(),
@@ -3208,6 +3912,48 @@ fn chip_button(ui: &mut Ui, label: &str, selected: bool, t: &Theme) -> egui::Res
         if selected { t.fg_default } else { t.fg_muted },
     );
     resp
+}
+
+fn compact_button(ui: &mut Ui, label: &str, t: &Theme, primary: bool) -> egui::Response {
+    let font = prop(12.0);
+    let tw = md::text_width(ui.painter(), label, &font);
+    let (rect, resp) = ui.allocate_exact_size(vec2(tw + 16.0, 26.0), Sense::click());
+    let p = ui.painter_at(rect);
+    let down = resp.is_pointer_button_down_on();
+    let (bg, fg, border) = if primary {
+        let bg = if down {
+            t.btn_primary_bg_active
+        } else if resp.hovered() {
+            t.btn_primary_bg_hover
+        } else {
+            t.btn_primary_bg
+        };
+        (bg, t.btn_primary_fg, bg)
+    } else {
+        let bg = if down {
+            t.btn_bg_active
+        } else if resp.hovered() {
+            t.btn_bg_hover
+        } else {
+            t.btn_bg
+        };
+        (bg, t.btn_fg, t.border_default)
+    };
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
+    p.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    resp
+}
+
+fn load_texture_from_bytes(
+    ctx: &egui::Context,
+    name: &str,
+    bytes: &[u8],
+) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (w, h) = img.dimensions();
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &img);
+    Some(ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR))
 }
 
 fn tab_button(ui: &mut Ui, label: &str, count: u64, selected: bool, t: &Theme) -> egui::Response {
@@ -3282,7 +4028,14 @@ fn draw_state_icon(p: &Painter, c: Pos2, r: f32, kind: ItemKind, state: State, t
     }
 }
 
-fn draw_repo_row(ui: &mut Ui, repo: &Repo, selected: bool, t: &Theme) -> egui::Response {
+fn draw_repo_row(
+    ui: &mut Ui,
+    repo: &Repo,
+    selected: bool,
+    tr_name: Option<&str>,
+    bilingual: bool,
+    t: &Theme,
+) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), REPO_ROW_H), Sense::click());
     let p = ui.painter_at(rect);
@@ -3306,10 +4059,15 @@ fn draw_repo_row(ui: &mut Ui, repo: &Repo, selected: bool, t: &Theme) -> egui::R
     }
 
     let name_font: FontId = if selected { bold(13.5) } else { prop(13.5) };
+    let display_name = match tr_name {
+        Some(tr) if bilingual => format!("{} ({tr})", repo.name_with_owner),
+        Some(tr) => format!("{}/{tr}", repo.owner),
+        None => repo.name_with_owner.clone(),
+    };
     md::draw_text(
         &p,
         pos2(rect.min.x + 36.0, rect.min.y + 8.0),
-        &repo.name_with_owner,
+        &display_name,
         &name_font,
         t.fg_default,
         rect.width() - 36.0 - 56.0,
@@ -3363,7 +4121,13 @@ fn draw_repo_row(ui: &mut Ui, repo: &Repo, selected: bool, t: &Theme) -> egui::R
     resp
 }
 
-fn draw_item_row(ui: &mut Ui, item: &Item, selected: bool, t: &Theme) -> egui::Response {
+fn draw_item_row(
+    ui: &mut Ui,
+    item: &Item,
+    selected: bool,
+    tr_title: Option<&str>,
+    t: &Theme,
+) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), ITEM_ROW_H), Sense::click());
     let p = ui.painter_at(rect);
@@ -3394,10 +4158,11 @@ fn draw_item_row(ui: &mut Ui, item: &Item, selected: bool, t: &Theme) -> egui::R
 
     // 标题 + 标签
     let title_font = bold(14.0);
+    let shown_title = tr_title.unwrap_or(&item.title);
     let tw = md::draw_text(
         &p,
         pos2(x0, rect.min.y + 9.0),
-        &item.title,
+        shown_title,
         &title_font,
         t.fg_default,
         (limit - x0).max(40.0),

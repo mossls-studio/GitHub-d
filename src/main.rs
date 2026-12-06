@@ -17,6 +17,7 @@ mod shot;
 mod state;
 mod theme;
 mod timing;
+mod translate;
 mod win;
 
 use eframe::egui::{self, FontFamily};
@@ -96,7 +97,7 @@ fn selftest() {
     let c = api::Client::new(tok);
 
     let t = Instant::now();
-    let (login, repos) = match c.repos() {
+    let (viewer, repos) = match c.repos() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("仓库列表失败：{e}");
@@ -105,7 +106,7 @@ fn selftest() {
     };
     println!(
         "仓库：login={} 数量={} 耗时={} ms",
-        login,
+        viewer.login,
         repos.len(),
         t.elapsed().as_millis()
     );
@@ -372,6 +373,15 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([960.0, 600.0])
         .with_resizable(true)
         .with_title("GitHub-d");
+    if let Ok(img) = image::load_from_memory(include_bytes!("../assets/github-icon-64.png")) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        vp = vp.with_icon(Arc::new(egui::IconData {
+            rgba: rgba.into_raw(),
+            width: w,
+            height: h,
+        }));
+    }
     if shot_path.is_none() {
         let size = st
             .win_size
