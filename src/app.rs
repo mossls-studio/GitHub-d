@@ -108,13 +108,6 @@ pub enum Msg {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MainView {
-    Repo,
-    Notifications,
-    Search,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum DetailTab {
     Conversation,
     Files,
@@ -143,10 +136,17 @@ pub struct App {
     login: String,
     viewer: Viewer,
     github_logo: Option<egui::TextureHandle>,
+    refresh_tex: Option<egui::TextureHandle>,
     avatar_tex: Option<egui::TextureHandle>,
     avatar_loading: bool,
     profile_menu_open: bool,
     profile_btn_rect: Option<Rect>,
+
+    dock_runtime: crate::dock::DockRuntime,
+    workspace_menu_open: bool,
+    workspace_btn_rect: Option<Rect>,
+    workspace_save_open: bool,
+    workspace_save_name: String,
 
     translate_modal_open: bool,
     translator: Arc<crate::translate::Translator>,
@@ -185,7 +185,6 @@ pub struct App {
     pr_files_seq: u64,
     diff: crate::diff::DiffState,
 
-    view: MainView,
     jump_input: String,
     focus_jump: bool,
     notifications: Vec<Notification>,
@@ -277,6 +276,11 @@ impl App {
             "github_logo",
             include_bytes!("../assets/github-mark.png"),
         );
+        let refresh_tex = load_texture_from_bytes(
+            &ctx,
+            "icon_refresh",
+            include_bytes!("../assets/icon-refresh.png"),
+        );
         let avatar_tex = crate::state::load_avatar_bytes()
             .and_then(|b| load_texture_from_bytes(&ctx, "user_avatar", &b));
 
@@ -309,10 +313,16 @@ impl App {
             login: String::new(),
             viewer: Viewer::default(),
             github_logo,
+            refresh_tex,
             avatar_tex,
             avatar_loading: false,
             profile_menu_open: false,
             profile_btn_rect: None,
+            dock_runtime: crate::dock::DockRuntime::default(),
+            workspace_menu_open: false,
+            workspace_btn_rect: None,
+            workspace_save_open: false,
+            workspace_save_name: String::new(),
             translate_modal_open: false,
             translator,
             trans_tx,
@@ -347,7 +357,6 @@ impl App {
             pr_files_error: None,
             pr_files_seq: 0,
             diff: crate::diff::DiffState::default(),
-            view: MainView::Repo,
             jump_input: String::new(),
             focus_jump: false,
             notifications: Vec::new(),
@@ -688,7 +697,7 @@ impl App {
                         self.notif_error = Some(e);
                     }
                 }
-                if self.view == MainView::Notifications {
+                if self.state.layout.current_root().contains(crate::dock::PanelKind::Notifications) {
                     self.last_ms = Some(ms);
                 }
             }
@@ -1130,7 +1139,10 @@ impl App {
     fn open_external_repo(&mut self, full: &str) {
         let idx = self.force_select(full);
         let canonical = self.repos[idx].name_with_owner.clone();
-        self.view = MainView::Repo;
+        self.state
+            .layout
+            .current_root_mut()
+            .ensure_panel_focused(crate::dock::PanelKind::Items);
         self.selected_repo = None;
         self.select_repo(idx);
 
@@ -1560,6 +1572,10 @@ impl App {
 
     fn open_item(&mut self, number: u64) {
         self.selected_item = Some(number);
+        self.state
+            .layout
+            .current_root_mut()
+            .ensure_panel_focused(crate::dock::PanelKind::Detail);
         self.detail_tab = DetailTab::Conversation;
         self.detail_wide = false;
         self.pr_files_loading = false;
@@ -1662,9 +1678,10 @@ impl App {
 
     fn header(&mut self, ui: &mut Ui, t: &Theme) {
         let mut want_refresh = false;
-        let mut want_view: Option<MainView> = None;
+        let mut want_focus_panel: Option<crate::dock::PanelKind> = None;
         let mut want_jump: Option<String> = None;
         let mut want_toggle_profile = false;
+        let mut want_toggle_ws = false;
         let mut want_open_translate = false;
         let mut want_new_issue = false;
 
@@ -1694,15 +1711,19 @@ impl App {
                     );
 
                     ui.add_space(6.0);
-                    if chip_button(ui, "仓库", self.view == MainView::Repo, t).clicked() {
-                        want_view = Some(MainView::Repo);
+                    let ws_label = format!("工作区：{}", self.state.layout.active);
+                    let ws_resp = chip_button(ui, &ws_label, self.workspace_menu_open, t)
+                        .on_hover_text("切换、保存或自定义 AE 风格工作区布局");
+                    self.workspace_btn_rect = Some(ws_resp.rect);
+                    if ws_resp.clicked() {
+                        want_toggle_ws = true;
                     }
 
                     ui.add_space(4.0);
                     let jump_resp = ui.add(
                         TextEdit::singleline(&mut self.jump_input)
                             .hint_text("直达 owner/repo (Ctrl+K)")
-                            .desired_width(180.0),
+                            .desired_width(175.0),
                     );
                     if self.focus_jump {
                         jump_resp.request_focus();
@@ -1760,14 +1781,14 @@ impl App {
                         if icon_button(
                             ui,
                             icons::bell,
-                            self.view == MainView::Notifications,
+                            false,
                             unread_count > 0,
                             &bell_tip,
                             t,
                         )
                         .clicked()
                         {
-                            want_view = Some(MainView::Notifications);
+                            want_focus_panel = Some(crate::dock::PanelKind::Notifications);
                         }
 
                         if icon_button(
@@ -1789,26 +1810,25 @@ impl App {
                             want_new_issue = true;
                         }
 
-                        if icon_button(ui, icons::refresh, false, false, "刷新当前视图 (F5)", t)
-                            .clicked()
-                        {
-                            want_refresh = true;
-                        }
-
-                        if icon_button(
+                        if icon_tex_button(
                             ui,
-                            icons::search,
-                            self.view == MainView::Search,
-                            false,
-                            "跨仓全局搜索",
+                            self.refresh_tex.as_ref(),
+                            icons::refresh,
+                            "刷新全部数据 (F5)",
                             t,
                         )
                         .clicked()
                         {
-                            want_view = Some(MainView::Search);
+                            want_refresh = true;
                         }
 
-                        let filter_w = (ui.available_width() - 28.0).clamp(120.0, 200.0);
+                        if icon_button(ui, icons::search, false, false, "跨仓全局搜索", t)
+                            .clicked()
+                        {
+                            want_focus_panel = Some(crate::dock::PanelKind::Search);
+                        }
+
+                        let filter_w = (ui.available_width() - 28.0).clamp(90.0, 190.0);
                         ui.add(
                             TextEdit::singleline(&mut self.item_filter)
                                 .hint_text("筛选标题 / 作者 / #号")
@@ -1821,23 +1841,31 @@ impl App {
                 });
             });
 
+        if want_toggle_ws {
+            self.workspace_menu_open = !self.workspace_menu_open;
+            self.profile_menu_open = false;
+        }
         if want_toggle_profile {
             self.profile_menu_open = !self.profile_menu_open;
+            self.workspace_menu_open = false;
         }
         if want_open_translate {
             self.translate_modal_open = !self.translate_modal_open;
             self.profile_menu_open = false;
+            self.workspace_menu_open = false;
         }
         if want_new_issue {
             self.new_issue_open = true;
             self.new_issue_error = None;
             self.profile_menu_open = false;
+            self.workspace_menu_open = false;
         }
-        if let Some(v) = want_view {
-            self.view = v;
-            self.detail_wide = false;
-            self.profile_menu_open = false;
-            if v == MainView::Notifications && self.notifications.is_empty() && !self.notif_loading
+        if let Some(kind) = want_focus_panel {
+            self.state.layout.current_root_mut().ensure_panel_focused(kind);
+            crate::state::save(&self.state);
+            if kind == crate::dock::PanelKind::Notifications
+                && self.notifications.is_empty()
+                && !self.notif_loading
             {
                 self.request_notifications();
             }
@@ -1847,110 +1875,93 @@ impl App {
             self.open_external_repo(&full);
         }
         if want_refresh {
-            match self.view {
-                MainView::Repo => self.refresh_all(),
-                MainView::Notifications => self.request_notifications(),
-                MainView::Search => self.request_search(),
-            }
+            self.refresh_all();
+            self.request_notifications();
         }
     }
 
     fn sidebar(&mut self, ui: &mut Ui, t: &Theme) {
         let mut clicked: Option<usize> = None;
 
-        egui::Panel::left("repos")
-            .exact_size(280.0)
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(t.bg_default).inner_margin(Margin::ZERO))
-            .show(ui, |ui| {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(14.0);
-                    ui.label(
-                        RichText::new("仓库")
-                            .font(bold(13.0))
-                            .color(t.fg_default),
-                    );
-                    ui.label(
-                        RichText::new(self.repos.len().to_string())
-                            .font(prop(12.0))
-                            .color(t.fg_muted),
-                    );
-                    if self.repos_loading {
-                        ui.add_space(4.0);
-                        let (r, _) = ui.allocate_exact_size(vec2(20.0, 16.0), Sense::hover());
-                        icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(12.0);
-                    ui.add(
-                        TextEdit::singleline(&mut self.repo_filter)
-                            .hint_text("筛选仓库…")
-                            .desired_width(256.0),
-                    );
-                });
-                ui.add_space(8.0);
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("仓库")
+                    .font(bold(13.0))
+                    .color(t.fg_default),
+            );
+            ui.label(
+                RichText::new(self.repos.len().to_string())
+                    .font(prop(12.0))
+                    .color(t.fg_muted),
+            );
+            if self.repos_loading {
+                ui.add_space(4.0);
+                let (r, _) = ui.allocate_exact_size(vec2(20.0, 16.0), Sense::hover());
+                icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let w = (ui.available_width() - 24.0).max(80.0);
+            ui.add(
+                TextEdit::singleline(&mut self.repo_filter)
+                    .hint_text("筛选仓库…")
+                    .desired_width(w),
+            );
+        });
+        ui.add_space(8.0);
 
-                if let Some(err) = &self.repos_error {
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.add_space(14.0);
-                        ui.label(
-                            RichText::new(err)
-                                .font(prop(12.5))
-                                .color(t.danger),
-                        );
-                    });
-                }
+        if let Some(err) = &self.repos_error {
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(14.0);
+                ui.label(RichText::new(err).font(prop(12.5)).color(t.danger));
+            });
+        }
 
-                let f = self.repo_filter.trim().to_lowercase();
-                let filtered: Vec<usize> = (0..self.repos.len())
-                    .filter(|i| {
-                        f.is_empty()
-                            || self.repos[*i]
-                                .name_with_owner
-                                .to_lowercase()
-                                .contains(&f)
+        let f = self.repo_filter.trim().to_lowercase();
+        let filtered: Vec<usize> = (0..self.repos.len())
+            .filter(|i| {
+                f.is_empty()
+                    || self.repos[*i]
+                        .name_with_owner
+                        .to_lowercase()
+                        .contains(&f)
+            })
+            .collect();
+
+        let selected = self.selected_repo;
+        let tr_names: Vec<Option<String>> =
+            if self.state.translate.enabled && self.state.translate.repo_name {
+                filtered
+                    .iter()
+                    .map(|&idx| {
+                        let name = self.repos[idx].name.clone();
+                        self.lookup_or_queue_tr(&name)
                     })
-                    .collect();
+                    .collect()
+            } else {
+                vec![None; filtered.len()]
+            };
+        let bilingual = self.state.translate.bilingual;
 
-                let selected = self.selected_repo;
-                    let tr_names: Vec<Option<String>> = if self.state.translate.enabled
-                        && self.state.translate.repo_name
+        ScrollArea::vertical()
+            .id_salt("repos_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, REPO_ROW_H, filtered.len(), |ui, range| {
+                for i in range {
+                    let idx = filtered[i];
+                    let repo = &self.repos[idx];
+                    let tr_name = tr_names.get(i).and_then(|x| x.as_deref());
+                    if draw_repo_row(ui, repo, selected == Some(idx), tr_name, bilingual, t)
+                        .clicked()
                     {
-                        filtered
-                            .iter()
-                            .map(|&idx| {
-                                let name = self.repos[idx].name.clone();
-                                self.lookup_or_queue_tr(&name)
-                            })
-                            .collect()
-                    } else {
-                        vec![None; filtered.len()]
-                    };
-                    let bilingual = self.state.translate.bilingual;
-
-                    ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show_rows(ui, REPO_ROW_H, filtered.len(), |ui, range| {
-                            for i in range {
-                                let idx = filtered[i];
-                                let repo = &self.repos[idx];
-                                let tr_name = tr_names.get(i).and_then(|x| x.as_deref());
-                                if draw_repo_row(ui, repo, selected == Some(idx), tr_name, bilingual, t)
-                                    .clicked()
-                                {
-                                    clicked = Some(idx);
-                                }
-                            }
-                        });
-
-                let r = ui.max_rect();
-                ui.painter()
-                    .vline(r.right(), r.y_range(), Stroke::new(1.0, t.border_default));
+                        clicked = Some(idx);
+                    }
+                }
             });
 
         if let Some(idx) = clicked {
@@ -1963,7 +1974,7 @@ impl App {
         let mut want_filter: Option<StateFilter> = None;
         let mut clicked_item: Option<u64> = None;
 
-        egui::CentralPanel::no_frame().show(ui, |ui| {
+        {
             if self.selected_repo.is_none() {
                 empty_state(ui, t, "从左侧选一个仓库", "一次 GraphQL 请求拉完 issue 与 PR");
                 return;
@@ -1991,7 +2002,8 @@ impl App {
                                 egui::Label::new(
                                     RichText::new(shown).font(prop(12.0)).color(t.fg_muted),
                                 )
-                                .truncate(),
+                                .selectable(true)
+                                .wrap(),
                             );
                         });
                 }
@@ -2209,7 +2221,7 @@ impl App {
             if want_retry {
                 self.refresh_all();
             }
-        });
+        }
 
         if let Some(tab) = want_tab {
             self.tab = tab;
@@ -2244,7 +2256,7 @@ impl App {
         let mut open_target: Option<(String, Option<u64>)> = None;
         let mut mark_id: Option<String> = None;
 
-        egui::CentralPanel::no_frame().show(ui, |ui| {
+        {
             Frame::new()
                 .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
@@ -2295,6 +2307,7 @@ impl App {
             }
 
             ScrollArea::vertical()
+                .id_salt("notif_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for n in &self.notifications {
@@ -2379,7 +2392,7 @@ impl App {
                         }
                     }
                 });
-        });
+        }
 
         if want_toggle_all {
             self.notif_show_all = !self.notif_show_all;
@@ -2403,7 +2416,7 @@ impl App {
         let mut want_search = false;
         let mut open_target: Option<(String, u64)> = None;
 
-        egui::CentralPanel::no_frame().show(ui, |ui| {
+        {
             Frame::new()
                 .inner_margin(Margin::symmetric(18, 12))
                 .show(ui, |ui| {
@@ -2467,6 +2480,7 @@ impl App {
             }
 
             ScrollArea::vertical()
+                .id_salt("search_scroll")
                 .auto_shrink([false, false])
                 .show_rows(ui, ITEM_ROW_H, self.search_hits.len(), |ui, range| {
                     for i in range {
@@ -2520,7 +2534,7 @@ impl App {
                         }
                     }
                 });
-        });
+        }
 
         if want_search {
             self.request_search();
@@ -2531,34 +2545,11 @@ impl App {
     }
 
     fn detail_panel(&mut self, ui: &mut Ui, t: &Theme) {
-        if self.detail_wide {
-            egui::CentralPanel::no_frame().show(ui, |ui| {
-                self.detail_panel_body(ui, t);
-            });
-        } else {
-            egui::Panel::right("detail")
-                .default_size(480.0)
-                .min_size(360.0)
-                .max_size(900.0)
-                .show_separator_line(false)
-                .frame(
-                    Frame::new().fill(t.bg_default).inner_margin(Margin {
-                        left: 1,
-                        right: 0,
-                        top: 0,
-                        bottom: 0,
-                    }),
-                )
-                .show(ui, |ui| {
-                    let r = ui.max_rect();
-                    ui.painter().vline(
-                        r.left() + 0.5,
-                        r.y_range(),
-                        Stroke::new(1.0, t.border_default),
-                    );
-                    self.detail_panel_body(ui, t);
-                });
+        if self.selected_item.is_none() {
+            empty_state(ui, t, "未选中条目", "在列表中点击一条 Issue 或 PR 查看详情与 Diff");
+            return;
         }
+        self.detail_panel_body(ui, t);
     }
 
     fn detail_panel_body(&mut self, ui: &mut Ui, t: &Theme) {
@@ -2724,6 +2715,7 @@ impl App {
             }
         } else {
             ScrollArea::vertical()
+                .id_salt("detail_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     Frame::new()
@@ -2800,6 +2792,7 @@ impl App {
                                             .font(bold(16.0))
                                             .color(t.fg_default),
                                     )
+                                    .selectable(true)
                                     .wrap(),
                                 );
                             });
@@ -2810,6 +2803,7 @@ impl App {
                                             .font(prop(12.0))
                                             .color(t.fg_subtle),
                                     )
+                                    .selectable(true)
                                     .wrap(),
                                 );
                             }
@@ -2822,7 +2816,12 @@ impl App {
                                 d.author,
                                 abs_time(&d.created_at)
                             );
-                            ui.label(RichText::new(meta).font(prop(12.5)).color(t.fg_muted));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(meta).font(prop(12.5)).color(t.fg_muted),
+                                )
+                                .selectable(true),
+                            );
 
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
@@ -3171,19 +3170,252 @@ impl App {
         }
         if let Some(tab) = want_tab {
             self.detail_tab = tab;
-            if tab == DetailTab::Files {
-                self.detail_wide = true;
-                if self.diff.files.is_empty() {
-                    if let Some(n) = self.selected_item {
-                        self.request_pr_files(n);
-                    }
+            if tab == DetailTab::Files && self.diff.files.is_empty() {
+                if let Some(n) = self.selected_item {
+                    self.request_pr_files(n);
                 }
-            } else {
-                self.detail_wide = false;
             }
         }
         if let Some(wide) = want_wide {
             self.detail_wide = wide;
+            if wide {
+                self.state.layout.switch("阅读宽屏");
+            } else {
+                self.state.layout.switch("默认三栏");
+            }
+            crate::state::save(&self.state);
+        }
+    }
+
+    fn workspace_menu(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.workspace_menu_open {
+            return;
+        }
+        let anchor = self
+            .workspace_btn_rect
+            .map(|r| pos2(r.left().max(10.0), r.bottom() + 6.0))
+            .unwrap_or_else(|| pos2(120.0, 56.0));
+        let mut close_menu = false;
+        let mut switch_to: Option<String> = None;
+        let mut want_save_cur = false;
+        let mut want_save_as = false;
+        let mut want_delete = false;
+        let mut want_reset = false;
+        let mut toggle_panel: Option<crate::dock::PanelKind> = None;
+
+        let names: Vec<(String, bool)> = self
+            .state
+            .layout
+            .workspaces
+            .iter()
+            .map(|w| (w.name.clone(), w.builtin))
+            .collect();
+        let active_name = self.state.layout.active.clone();
+        let is_builtin = self.state.layout.is_current_builtin();
+        let panel_states: Vec<(crate::dock::PanelKind, bool)> = crate::dock::PanelKind::ALL
+            .iter()
+            .map(|&k| (k, self.state.layout.current_root().contains(k)))
+            .collect();
+
+        let area_resp = egui::Area::new(egui::Id::unique("workspace_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(t.bg_overlay)
+                    .stroke(Stroke::new(1.0, t.border_default))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(10, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(220.0);
+                        ui.label(
+                            RichText::new("工作区预设")
+                                .font(bold(11.5))
+                                .color(t.fg_muted),
+                        );
+                        ui.add_space(4.0);
+                        let row_btn = |ui: &mut Ui, prefix: &str, label: &str| -> bool {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 28.0),
+                                Sense::click(),
+                            );
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(6), t.bg_muted);
+                            }
+                            ui.painter().text(
+                                pos2(rect.left() + 8.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                format!("{prefix}{label}"),
+                                prop(12.5),
+                                t.fg_default,
+                            );
+                            resp.clicked()
+                        };
+
+                        for (name, builtin) in &names {
+                            let mark = if name == &active_name { "✓ " } else { "   " };
+                            let suffix = if *builtin { "" } else { " *" };
+                            if row_btn(ui, mark, &format!("{name}{suffix}")) {
+                                switch_to = Some(name.clone());
+                                close_menu = true;
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        let y = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.available_rect_before_wrap().x_range(),
+                            y,
+                            Stroke::new(1.0, t.border_muted),
+                        );
+                        ui.add_space(4.0);
+
+                        if row_btn(ui, "", "保存当前工作区") {
+                            want_save_cur = true;
+                            close_menu = true;
+                        }
+                        if row_btn(ui, "", "另存为新工作区…") {
+                            want_save_as = true;
+                            close_menu = true;
+                        }
+                        if !is_builtin && row_btn(ui, "", "删除当前工作区") {
+                            want_delete = true;
+                            close_menu = true;
+                        }
+                        if row_btn(ui, "", "重置内置工作区") {
+                            want_reset = true;
+                            close_menu = true;
+                        }
+
+                        ui.add_space(4.0);
+                        let y = ui.cursor().top();
+                        ui.painter().hline(
+                            ui.available_rect_before_wrap().x_range(),
+                            y,
+                            Stroke::new(1.0, t.border_muted),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("显示 / 隐藏模块面板")
+                                .font(bold(11.5))
+                                .color(t.fg_muted),
+                        );
+                        ui.add_space(4.0);
+                        for (kind, shown) in panel_states {
+                            let mark = if shown { "☑ " } else { "☐ " };
+                            if row_btn(ui, mark, kind.title()) {
+                                toggle_panel = Some(kind);
+                            }
+                        }
+                    });
+            });
+
+        if area_resp.response.clicked_elsewhere()
+            && !self
+                .workspace_btn_rect
+                .map(|r| {
+                    ctx.pointer_latest_pos()
+                        .map(|p| r.contains(p))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        {
+            close_menu = true;
+        }
+        if close_menu {
+            self.workspace_menu_open = false;
+        }
+        if let Some(name) = switch_to {
+            self.state.layout.switch(&name);
+            crate::state::save(&self.state);
+            self.status = format!("已切换工作区：{name}");
+        }
+        if want_save_cur {
+            crate::state::save(&self.state);
+            self.status = format!("已保存工作区「{}」", self.state.layout.active);
+        }
+        if want_save_as {
+            self.workspace_save_open = true;
+            self.workspace_save_name.clear();
+        }
+        if want_delete && self.state.layout.delete_active() {
+            crate::state::save(&self.state);
+            self.status = format!("已删除工作区，切回「{}」", self.state.layout.active);
+        }
+        if want_reset {
+            self.state.layout.reset_builtins();
+            crate::state::save(&self.state);
+            self.status = "已重置内置工作区".to_string();
+        }
+        if let Some(kind) = toggle_panel {
+            let root = self.state.layout.current_root_mut();
+            if root.contains(kind) {
+                let _ = root.remove_panel(kind);
+            } else {
+                root.ensure_panel_focused(kind);
+            }
+            crate::state::save(&self.state);
+        }
+    }
+
+    fn workspace_save_modal(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.workspace_save_open {
+            return;
+        }
+        modal_backdrop(ctx);
+        let mut want_ok = false;
+        let mut want_cancel = false;
+        let win_frame = Frame::new()
+            .fill(t.bg_overlay)
+            .stroke(Stroke::new(1.0, t.border_default))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(20, 16));
+
+        egui::Window::new("另存为新工作区")
+            .collapsible(false)
+            .resizable(false)
+            .frame(win_frame)
+            .fixed_size(vec2(360.0, 0.0))
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(320.0);
+                ui.label(
+                    RichText::new("为当前分栏与停靠布局命名：")
+                        .font(prop(12.5))
+                        .color(t.fg_muted),
+                );
+                ui.add_space(8.0);
+                let resp = ui.add(
+                    TextEdit::singleline(&mut self.workspace_save_name)
+                        .hint_text("例如：我的 PR 审查区")
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    want_ok = true;
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let can = !self.workspace_save_name.trim().is_empty();
+                    if primer_button(ui, "保存", t, can).clicked() && can {
+                        want_ok = true;
+                    }
+                    if primer_button(ui, "取消", t, false).clicked() {
+                        want_cancel = true;
+                    }
+                });
+            });
+
+        if want_ok && !self.workspace_save_name.trim().is_empty() {
+            let name = self.workspace_save_name.trim().to_string();
+            let root = self.state.layout.current_root().clone();
+            self.state.layout.save_as(name.clone(), root);
+            crate::state::save(&self.state);
+            self.workspace_save_open = false;
+            self.status = format!("已新增工作区「{name}」");
+        } else if want_cancel {
+            self.workspace_save_open = false;
         }
     }
 
@@ -3346,8 +3578,15 @@ impl App {
             ctx.open_url(egui::OpenUrl::new_tab(u));
         }
         if want_repo_view {
-            self.view = MainView::Repo;
-            self.detail_wide = false;
+            self.state
+                .layout
+                .current_root_mut()
+                .ensure_panel_focused(crate::dock::PanelKind::Repos);
+            self.state
+                .layout
+                .current_root_mut()
+                .ensure_panel_focused(crate::dock::PanelKind::Items);
+            crate::state::save(&self.state);
         }
         if want_translate_modal {
             self.translate_modal_open = true;
@@ -3738,7 +3977,7 @@ impl App {
         if maximized != Some(true) {
             if let Some(r) = inner {
                 let (w, h) = (r.width(), r.height());
-                if w >= 960.0 && h >= 600.0 {
+                if w >= 640.0 && h >= 420.0 {
                     let prev = self.state.win_size.unwrap_or([0.0, 0.0]);
                     if (prev[0] - w).abs() > 2.0 || (prev[1] - h).abs() > 2.0 {
                         self.state.win_size = Some([w, h]);
@@ -3847,7 +4086,11 @@ impl eframe::App for App {
             self.focus_jump = true;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.profile_menu_open {
+            if self.workspace_menu_open {
+                self.workspace_menu_open = false;
+            } else if self.workspace_save_open {
+                self.workspace_save_open = false;
+            } else if self.profile_menu_open {
                 self.profile_menu_open = false;
             } else if self.translate_modal_open {
                 self.translate_modal_open = false;
@@ -3865,13 +4108,10 @@ impl eframe::App for App {
             i.key_pressed(egui::Key::F5)
                 || (i.modifiers.command && i.key_pressed(egui::Key::R))
         }) {
-            match self.view {
-                MainView::Repo => self.refresh_all(),
-                MainView::Notifications => self.request_notifications(),
-                MainView::Search => self.request_search(),
-            }
+            self.refresh_all();
+            self.request_notifications();
         }
-        if !ui.ctx().egui_wants_keyboard_input() && self.view == MainView::Repo {
+        if !ui.ctx().egui_wants_keyboard_input() {
             let (down, up, open_b, copy_l) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown),
@@ -3903,25 +4143,45 @@ impl eframe::App for App {
 
         self.header(ui, &t);
         self.status_bar(ui, &t);
-        match self.view {
-            MainView::Repo => {
-                self.sidebar(ui, &t);
-                if self.selected_item.is_some() {
-                    self.detail_panel(ui, &t);
-                }
-                if !(self.selected_item.is_some() && self.detail_wide) {
-                    self.main_panel(ui, &t);
-                }
-            }
-            MainView::Notifications => {
-                self.notifications_panel(ui, &t);
-            }
-            MainView::Search => {
-                self.search_panel(ui, &t);
-            }
+
+        let mut root = self.state.layout.current_root().clone();
+        let mut dock_changed = false;
+        let prev_selected = self.selected_item;
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let rect = ui.available_rect_before_wrap();
+            let mut runtime = std::mem::take(&mut self.dock_runtime);
+            dock_changed = crate::dock::render_dock(
+                ui,
+                &mut root,
+                &mut runtime,
+                &t,
+                rect,
+                &mut |ui, kind| match kind {
+                    crate::dock::PanelKind::Repos => self.sidebar(ui, &t),
+                    crate::dock::PanelKind::Items => self.main_panel(ui, &t),
+                    crate::dock::PanelKind::Detail => self.detail_panel(ui, &t),
+                    crate::dock::PanelKind::Notifications => self.notifications_panel(ui, &t),
+                    crate::dock::PanelKind::Search => self.search_panel(ui, &t),
+                },
+            );
+            self.dock_runtime = runtime;
+        });
+        // 如果点击列表条目新选中了详情，自动确保详情面板聚焦
+        if self.selected_item != prev_selected && self.selected_item.is_some() {
+            root.ensure_panel_focused(crate::dock::PanelKind::Detail);
+            dock_changed = true;
         }
+        if self.state.layout.current_root().count_panels() == root.count_panels() || dock_changed {
+            *self.state.layout.current_root_mut() = root;
+        }
+        if dock_changed {
+            crate::state::save(&self.state);
+        }
+
         self.new_issue_modal(ui.ctx(), &t);
         self.translate_modal(ui.ctx(), &t);
+        self.workspace_save_modal(ui.ctx(), &t);
+        self.workspace_menu(ui.ctx(), &t);
         self.profile_menu(ui.ctx(), &t);
     }
 }
@@ -4088,6 +4348,38 @@ fn modal_backdrop(ctx: &egui::Context) {
             ui.painter()
                 .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
         });
+}
+
+fn icon_tex_button(
+    ui: &mut Ui,
+    tex: Option<&egui::TextureHandle>,
+    fallback: IconFn,
+    tooltip: &str,
+    t: &Theme,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+    let p = ui.painter_at(rect);
+    let bg = if resp.hovered() { t.btn_bg_hover } else { t.btn_bg };
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, t.border_default),
+        StrokeKind::Inside,
+    );
+    let fg = if resp.hovered() { t.fg_default } else { t.fg_muted };
+    if let Some(tx) = tex {
+        let icon_rect = Rect::from_center_size(rect.center(), vec2(15.0, 15.0));
+        egui::Image::new((tx.id(), vec2(15.0, 15.0)))
+            .tint(fg)
+            .paint_at(ui, icon_rect);
+    } else {
+        fallback(&p, rect.center(), 7.5, fg);
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
 }
 
 fn icon_button(

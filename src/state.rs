@@ -14,6 +14,7 @@ pub struct State {
     pub win_pos: Option<[f32; 2]>,
     pub maximized: Option<bool>,
     pub translate: crate::translate::TranslateConfig,
+    pub layout: crate::dock::WorkspaceState,
 }
 
 pub fn avatar_cache_path() -> Option<std::path::PathBuf> {
@@ -96,6 +97,14 @@ pub fn load() -> State {
             .get("translate")
             .and_then(|x| serde_json::from_value(x.clone()).ok())
             .unwrap_or_default(),
+        layout: {
+            let mut ws: crate::dock::WorkspaceState = v
+                .get("layout")
+                .and_then(|x| serde_json::from_value(x.clone()).ok())
+                .unwrap_or_default();
+            ws.ensure_valid();
+            ws
+        },
     }
 }
 
@@ -114,6 +123,7 @@ pub fn save(state: &State) {
         "win_pos": state.win_pos,
         "maximized": state.maximized,
         "translate": state.translate,
+        "layout": state.layout,
     });
     let _ = std::fs::write(&p, v.to_string());
 }

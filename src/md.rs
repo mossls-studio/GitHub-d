@@ -110,17 +110,19 @@ pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
         // 引用
         if let Some(rest) = trimmed.strip_prefix('>') {
             let rest = rest.trim_start();
-            let (rect, resp, galley, links) =
-                measure_paragraph(ui, rest, prop(14.0), t, 14.0, t.fg_muted);
-            let p = ui.painter_at(rect.expand(2.0));
-            p.rect_filled(
-                Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
-                1.0,
-                t.border_emphasis,
-            );
-            let origin = rect.min + vec2(14.0, 0.0);
-            p.galley(origin, galley.clone(), t.fg_muted);
-            handle_link_interaction(ui, &resp, &galley, origin, &links);
+            let resp = egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 14,
+                    right: 0,
+                    top: 1,
+                    bottom: 1,
+                })
+                .show(ui, |ui| {
+                    paragraph(ui, rest, prop(14.0), t, 0.0, t.fg_muted);
+                })
+                .response;
+            let bar = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
+            ui.painter_at(bar).rect_filled(bar, 1.0, t.border_emphasis);
             ui.add_space(4.0);
             idx += 1;
             continue;
@@ -199,19 +201,19 @@ fn render_table(ui: &mut Ui, header: &[String], rows: &[Vec<String>], t: &Theme)
     let pad_y = 5.0;
 
     let draw_row = |ui: &mut Ui, cells: &[String], is_header: bool, row_idx: usize| {
-        let mut galleys = Vec::with_capacity(cols);
+        let mut jobs = Vec::with_capacity(cols);
         let mut row_h: f32 = 24.0;
         let font = if is_header { bold(13.0) } else { prop(13.0) };
         for c in 0..cols {
             let txt = cells.get(c).map(|s| s.as_str()).unwrap_or("");
             let (job, links) =
                 inline_job(txt, &font, t, (col_w - pad_x * 2.0).max(24.0), t.fg_default);
-            let g = ui.painter().layout_job(job);
+            let g = ui.painter().layout_job(job.clone());
             row_h = row_h.max(g.size().y + pad_y * 2.0);
-            galleys.push((g, links));
+            jobs.push((job, g, links));
         }
 
-        let (rect, resp) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::click());
+        let (rect, _) = ui.allocate_exact_size(vec2(total_w, row_h), Sense::hover());
         let p = ui.painter_at(rect);
         let bg = if is_header {
             t.bg_muted
@@ -228,14 +230,19 @@ fn render_table(ui: &mut Ui, header: &[String], rows: &[Vec<String>], t: &Theme)
             StrokeKind::Inside,
         );
 
-        for (c, (g, links)) in galleys.into_iter().enumerate() {
+        for (c, (job, g, links)) in jobs.into_iter().enumerate() {
             let cell_x = rect.min.x + c as f32 * col_w;
             if c > 0 {
                 p.vline(cell_x, rect.y_range(), Stroke::new(1.0, t.border_muted));
             }
-            let origin = pos2(cell_x + pad_x, rect.min.y + pad_y);
-            p.galley(origin, g.clone(), t.fg_default);
-            handle_link_interaction(ui, &resp, &g, origin, &links);
+            let cell_rect = Rect::from_min_max(
+                pos2(cell_x + pad_x, rect.min.y + pad_y),
+                pos2(cell_x + col_w - pad_x, rect.max.y - pad_y),
+            );
+            ui.scope_builder(egui::UiBuilder::new().max_rect(cell_rect), |ui| {
+                let resp = ui.add(egui::Label::new(job).selectable(true).wrap());
+                handle_link_interaction(ui, &resp, &g, resp.rect.min, &links);
+            });
         }
     };
 
@@ -260,72 +267,35 @@ fn list_item(ui: &mut Ui, rest: &str, marker: &str, t: &Theme) {
         (None, rest)
     };
 
-    let indent = 20.0;
-    let (rect, resp, galley, links) =
-        measure_paragraph(ui, body, prop(14.0), t, indent, t.fg_default);
-    let p = ui.painter_at(rect);
-    let mc = rect.min + vec2(6.0, 8.0);
-
-    match checked {
-        Some(false) => {
-            let r = Rect::from_min_size(mc - vec2(5.0, 5.0), vec2(11.0, 11.0));
-            p.rect_stroke(
-                r,
-                CornerRadius::same(2),
-                Stroke::new(1.2, t.fg_muted),
-                StrokeKind::Middle,
-            );
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(20.0, 18.0), Sense::hover());
+        let p = ui.painter_at(rect);
+        let mc = rect.min + vec2(6.0, 9.0);
+        match checked {
+            Some(false) => {
+                let r = Rect::from_min_size(mc - vec2(5.0, 5.0), vec2(11.0, 11.0));
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(2),
+                    Stroke::new(1.2, t.fg_muted),
+                    StrokeKind::Middle,
+                );
+            }
+            Some(true) => {
+                let r = Rect::from_min_size(mc - vec2(5.0, 5.0), vec2(11.0, 11.0));
+                p.rect_filled(r, CornerRadius::same(2), t.accent_emphasis);
+                let s = Stroke::new(1.5, t.fg_on_emphasis);
+                p.line_segment([mc + vec2(-3.0, 0.0), mc + vec2(-1.0, 2.5)], s);
+                p.line_segment([mc + vec2(-1.0, 2.5), mc + vec2(3.5, -3.0)], s);
+            }
+            None => {
+                p.text(mc, Align2::CENTER_CENTER, marker, prop(13.0), t.fg_muted);
+            }
         }
-        Some(true) => {
-            let r = Rect::from_min_size(mc - vec2(5.0, 5.0), vec2(11.0, 11.0));
-            p.rect_filled(r, CornerRadius::same(2), t.accent_emphasis);
-            let s = Stroke::new(1.5, t.fg_on_emphasis);
-            p.line_segment([mc + vec2(-3.0, 0.0), mc + vec2(-1.0, 2.5)], s);
-            p.line_segment([mc + vec2(-1.0, 2.5), mc + vec2(3.5, -3.0)], s);
-        }
-        None => {
-            p.text(mc, Align2::CENTER_CENTER, marker, prop(13.0), t.fg_muted);
-        }
-    }
-
-    let origin = rect.min + vec2(indent, 0.0);
-    p.galley(origin, galley.clone(), t.fg_default);
-    handle_link_interaction(ui, &resp, &galley, origin, &links);
+        paragraph(ui, body, prop(14.0), t, 0.0, t.fg_default);
+    });
     ui.add_space(2.0);
-}
-
-/// 排版并占位，返回（矩形，交互响应，galley，链接区间）
-fn measure_paragraph(
-    ui: &mut Ui,
-    text: &str,
-    font: egui::FontId,
-    t: &Theme,
-    indent: f32,
-    color: Color32,
-) -> (
-    Rect,
-    Response,
-    std::sync::Arc<egui::Galley>,
-    Vec<LinkSpan>,
-) {
-    let (job, links) = inline_job(
-        text,
-        &font,
-        t,
-        (ui.available_width() - indent).max(40.0),
-        color,
-    );
-    let galley = ui.painter().layout_job(job);
-    let sense = if links.is_empty() {
-        Sense::hover()
-    } else {
-        Sense::click()
-    };
-    let (rect, resp) = ui.allocate_exact_size(
-        vec2(galley.size().x + indent, galley.size().y),
-        sense,
-    );
-    (rect, resp, galley, links)
 }
 
 fn handle_link_interaction(
@@ -346,13 +316,9 @@ fn handle_link_interaction(
         return;
     }
     let idx = galley.cursor_from_pos(rel).index;
-    if let Some(hit) = links
-        .iter()
-        .find(|l| {
-            idx >= egui::text::CharIndex(l.char_start)
-                && idx < egui::text::CharIndex(l.char_end)
-        })
-    {
+    if let Some(hit) = links.iter().find(|l| {
+        idx >= egui::text::CharIndex(l.char_start) && idx < egui::text::CharIndex(l.char_end)
+    }) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if resp.clicked() {
             ui.ctx()
@@ -362,10 +328,22 @@ fn handle_link_interaction(
 }
 
 fn paragraph(ui: &mut Ui, text: &str, font: egui::FontId, t: &Theme, indent: f32, color: Color32) {
-    let (rect, resp, galley, links) = measure_paragraph(ui, text, font, t, indent, color);
-    let origin = rect.min + vec2(indent, 0.0);
-    ui.painter_at(rect).galley(origin, galley.clone(), color);
-    handle_link_interaction(ui, &resp, &galley, origin, &links);
+    let (job, links) = inline_job(
+        text,
+        &font,
+        t,
+        (ui.available_width() - indent).max(40.0),
+        color,
+    );
+    let galley = if links.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout_job(job.clone()))
+    };
+    let resp = ui.add(egui::Label::new(job).selectable(true).wrap());
+    if let Some(g) = galley {
+        handle_link_interaction(ui, &resp, &g, resp.rect.min, &links);
+    }
 }
 
 fn is_keyword(word: &str) -> bool {
@@ -535,7 +513,7 @@ fn code_block(ui: &mut Ui, code: &str, lang: &str, t: &Theme) {
     let header_h = 22.0;
     let avail_w = ui.available_width().max(80.0);
     let job = highlight_code(code, (avail_w - pad * 2.0).max(40.0), t);
-    let galley = ui.painter().layout_job(job);
+    let galley = ui.painter().layout_job(job.clone());
     let size = vec2(
         avail_w.min(galley.size().x.max(120.0) + pad * 2.0).max(avail_w.min(260.0)),
         header_h + galley.size().y + pad * 2.0,
@@ -547,7 +525,7 @@ fn code_block(ui: &mut Ui, code: &str, lang: &str, t: &Theme) {
         rect,
         CornerRadius::same(6),
         Stroke::new(1.0, t.border_muted),
-        StrokeKind::Middle,
+        StrokeKind::Inside,
     );
 
     // 顶部语言标签 + 复制按钮
@@ -590,7 +568,13 @@ fn code_block(ui: &mut Ui, code: &str, lang: &str, t: &Theme) {
         ui.ctx().copy_text(code.trim_end().to_string());
     }
 
-    p.galley(pos2(rect.min.x + pad, header_bottom + pad * 0.8), galley, t.fg_default);
+    let code_rect = Rect::from_min_max(
+        pos2(rect.min.x + pad, header_bottom + pad * 0.8),
+        pos2(rect.max.x - pad, rect.max.y - pad * 0.6),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(code_rect), |ui| {
+        ui.add(egui::Label::new(job).selectable(true).wrap());
+    });
     ui.add_space(6.0);
 }
 

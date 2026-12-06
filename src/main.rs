@@ -10,6 +10,7 @@ mod api;
 mod app;
 mod cache;
 mod diff;
+mod dock;
 mod icons;
 mod md;
 mod model;
@@ -370,7 +371,7 @@ fn main() -> eframe::Result<()> {
     timing::mark("取数线程已启动");
 
     let mut vp = egui::ViewportBuilder::default()
-        .with_min_inner_size([960.0, 600.0])
+        .with_min_inner_size([640.0, 420.0])
         .with_resizable(true)
         .with_title("GitHub-d");
     if let Ok(img) = image::load_from_memory(include_bytes!("../assets/github-icon-64.png")) {
@@ -385,7 +386,7 @@ fn main() -> eframe::Result<()> {
     if shot_path.is_none() {
         let size = st
             .win_size
-            .filter(|[w, h]| *w >= 960.0 && *w <= 4000.0 && *h >= 600.0 && *h <= 3000.0)
+            .filter(|[w, h]| *w >= 640.0 && *w <= 4000.0 && *h >= 420.0 && *h <= 3000.0)
             .unwrap_or([1320.0, 820.0]);
         vp = vp.with_inner_size(size);
         if let Some([x, y]) = st

@@ -507,13 +507,17 @@ fn draw_code_row(
         mono(12.0),
         sign_col,
     );
-    p.text(
-        pos2(rect.left() + 102.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        text,
-        mono(12.0),
-        text_col,
-    );
+    let code_rect = egui::Rect::from_min_max(pos2(rect.left() + 102.0, rect.top() + 2.0), rect.max);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(code_rect), |ui| {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .font(mono(12.0))
+                    .color(text_col),
+            )
+            .selectable(true),
+        );
+    });
 }
 
 fn draw_notice_row(ui: &mut Ui, text: &str, t: &Theme) {
