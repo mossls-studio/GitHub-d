@@ -1,52 +1,235 @@
-//! 本地磁盘缓存（stale-while-revalidate）。
+//! 本地 SQLite 缓存（WAL 模式 + 后台异步写线程）。
 //!
-//! 放 `%LOCALAPPDATA%\github-d\cache.json`：冷启动首帧直接显示上次的仓库列表
-//! 与选中仓库的 issue/PR 列表，后台静默拉最新数据再无感替换。
+//! 放 `%LOCALAPPDATA%\github-d\cache.db`：
+//! - `meta`：账号登录名与仓库列表
+//! - `items_cache`：按 `(repo, filter)` 缓存 issue/PR 列表与分页游标
+//! - `detail_cache`：按 `(repo, number)` 缓存已打开过的详情与评论
 
-use crate::model::{ItemsPayload, Repo};
+use crate::model::{Detail, ItemsPayload, Repo};
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Cache {
-    pub login: String,
-    pub repos: Vec<Repo>,
-    pub items_repo: String,
-    pub items: ItemsPayload,
+#[derive(Serialize, Deserialize)]
+struct ReposEntry {
+    login: String,
+    repos: Vec<Repo>,
 }
 
-fn path() -> Option<PathBuf> {
+enum WriteOp {
+    Repos {
+        login: String,
+        repos: Vec<Repo>,
+    },
+    Items {
+        repo: String,
+        filter: u8,
+        payload: ItemsPayload,
+    },
+    Detail {
+        repo: String,
+        number: u64,
+        detail: Detail,
+    },
+}
+
+pub struct Store {
+    reader: Mutex<Option<Connection>>,
+    writer: Option<Sender<WriteOp>>,
+}
+
+fn db_path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     let mut p = PathBuf::from(base);
     p.push("github-d");
-    p.push("cache.json");
+    p.push("cache.db");
     Some(p)
 }
 
-pub fn load() -> Option<Cache> {
-    let p = path()?;
-    let bytes = std::fs::read(&p).ok()?;
-    serde_json::from_slice(&bytes).ok()
+fn now_ts() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-pub fn save_async(cache: Cache) {
-    std::thread::spawn(move || {
-        let Some(p) = path() else {
-            return;
+fn open_conn(path: &PathBuf) -> Option<Connection> {
+    let conn = Connection::open(path).ok()?;
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 3000;
+         CREATE TABLE IF NOT EXISTS meta (
+             k TEXT PRIMARY KEY,
+             v TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS items_cache (
+             repo TEXT NOT NULL,
+             filter INTEGER NOT NULL,
+             payload TEXT NOT NULL,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (repo, filter)
+         );
+         CREATE TABLE IF NOT EXISTS detail_cache (
+             repo TEXT NOT NULL,
+             number INTEGER NOT NULL,
+             payload TEXT NOT NULL,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (repo, number)
+         );",
+    );
+    Some(conn)
+}
+
+impl Store {
+    pub fn open() -> Self {
+        let Some(path) = db_path() else {
+            return Self {
+                reader: Mutex::new(None),
+                writer: None,
+            };
         };
-        if let Some(dir) = p.parent() {
+        if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let Ok(bytes) = serde_json::to_vec(&cache) else {
-            return;
-        };
-        let tmp = p.with_extension("json.tmp");
-        if std::fs::write(&tmp, &bytes).is_ok() {
-            if std::fs::rename(&tmp, &p).is_ok() {
-                return;
-            }
-            let _ = std::fs::remove_file(&tmp);
+
+        let reader = open_conn(&path);
+        if reader.is_none() {
+            return Self {
+                reader: Mutex::new(None),
+                writer: None,
+            };
         }
-        let _ = std::fs::write(&p, &bytes);
-    });
+
+        let (tx, rx) = channel::<WriteOp>();
+        let write_path = path;
+        std::thread::spawn(move || {
+            let Some(conn) = open_conn(&write_path) else {
+                return;
+            };
+            while let Ok(op) = rx.recv() {
+                let ts = now_ts();
+                match op {
+                    WriteOp::Repos { login, repos } => {
+                        if let Ok(json) = serde_json::to_string(&ReposEntry { login, repos }) {
+                            let _ = conn.execute(
+                                "INSERT INTO meta (k, v, updated_at) VALUES ('repos', ?1, ?2)
+                                 ON CONFLICT(k) DO UPDATE SET v = excluded.v, updated_at = excluded.updated_at",
+                                params![json, ts],
+                            );
+                        }
+                    }
+                    WriteOp::Items {
+                        repo,
+                        filter,
+                        payload,
+                    } => {
+                        if let Ok(json) = serde_json::to_string(&payload) {
+                            let _ = conn.execute(
+                                "INSERT INTO items_cache (repo, filter, payload, updated_at) VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(repo, filter) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+                                params![repo.to_ascii_lowercase(), filter as i64, json, ts],
+                            );
+                        }
+                    }
+                    WriteOp::Detail {
+                        repo,
+                        number,
+                        detail,
+                    } => {
+                        if let Ok(json) = serde_json::to_string(&detail) {
+                            let _ = conn.execute(
+                                "INSERT INTO detail_cache (repo, number, payload, updated_at) VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(repo, number) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+                                params![repo.to_ascii_lowercase(), number as i64, json, ts],
+                            );
+                        }
+                    }
+                }
+            }
+        });
+
+        Self {
+            reader: Mutex::new(reader),
+            writer: Some(tx),
+        }
+    }
+
+    pub fn load_repos(&self) -> Option<(String, Vec<Repo>)> {
+        let guard = self.reader.lock().ok()?;
+        let conn = guard.as_ref()?;
+        let json: String = conn
+            .query_row("SELECT v FROM meta WHERE k = 'repos'", [], |r| r.get(0))
+            .ok()?;
+        let entry: ReposEntry = serde_json::from_str(&json).ok()?;
+        if entry.repos.is_empty() {
+            return None;
+        }
+        Some((entry.login, entry.repos))
+    }
+
+    pub fn load_items(&self, repo: &str, filter: u8) -> Option<ItemsPayload> {
+        let guard = self.reader.lock().ok()?;
+        let conn = guard.as_ref()?;
+        let json: String = conn
+            .query_row(
+                "SELECT payload FROM items_cache WHERE repo = ?1 AND filter = ?2",
+                params![repo.to_ascii_lowercase(), filter as i64],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn load_detail(&self, repo: &str, number: u64) -> Option<Detail> {
+        let guard = self.reader.lock().ok()?;
+        let conn = guard.as_ref()?;
+        let json: String = conn
+            .query_row(
+                "SELECT payload FROM detail_cache WHERE repo = ?1 AND number = ?2",
+                params![repo.to_ascii_lowercase(), number as i64],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn save_repos(&self, login: String, repos: Vec<Repo>) {
+        if repos.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::Repos { login, repos });
+        }
+    }
+
+    pub fn save_items(&self, repo: String, filter: u8, payload: ItemsPayload) {
+        if repo.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::Items {
+                repo,
+                filter,
+                payload,
+            });
+        }
+    }
+
+    pub fn save_detail(&self, repo: String, number: u64, detail: Detail) {
+        if repo.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::Detail {
+                repo,
+                number,
+                detail,
+            });
+        }
+    }
 }

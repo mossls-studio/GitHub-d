@@ -54,16 +54,24 @@ pub struct ItemsPayload {
     pub items: Vec<Item>,
     pub issue_total: u64,
     pub pr_total: u64,
+    #[serde(default)]
+    pub issue_cursor: Option<String>,
+    #[serde(default)]
+    pub issue_has_next: bool,
+    #[serde(default)]
+    pub pr_cursor: Option<String>,
+    #[serde(default)]
+    pub pr_has_next: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comment {
     pub author: String,
     pub body: String,
     pub created_at: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Detail {
     pub kind: ItemKind,
     pub number: u64,

@@ -39,6 +39,7 @@ query($owner: String!, $name: String!, $issueStates: [IssueState!], $prStates: [
   repository(owner: $owner, name: $name) {
     issues(first: 60, states: $issueStates, orderBy: {field: UPDATED_AT, direction: DESC}) {
       totalCount
+      pageInfo { hasNextPage endCursor }
       nodes {
         number title state updatedAt
         author { login }
@@ -48,6 +49,37 @@ query($owner: String!, $name: String!, $issueStates: [IssueState!], $prStates: [
     }
     pullRequests(first: 60, states: $prStates, orderBy: {field: UPDATED_AT, direction: DESC}) {
       totalCount
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title state isDraft updatedAt
+        author { login }
+        comments { totalCount }
+        labels(first: 6) { nodes { name color } }
+      }
+    }
+  }
+}"#;
+
+const Q_MORE_ISSUES: &str = r#"
+query($owner: String!, $name: String!, $states: [IssueState!], $after: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 60, states: $states, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title state updatedAt
+        author { login }
+        comments { totalCount }
+        labels(first: 6) { nodes { name color } }
+      }
+    }
+  }
+}"#;
+
+const Q_MORE_PRS: &str = r#"
+query($owner: String!, $name: String!, $states: [PullRequestState!], $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(first: 60, states: $states, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number title state isDraft updatedAt
         author { login }
@@ -314,6 +346,78 @@ fn author(v: &Value) -> String {
     }
 }
 
+fn issue_states_json(open_only: bool, closed_only: bool) -> Value {
+    if open_only {
+        json!(["OPEN"])
+    } else if closed_only {
+        json!(["CLOSED"])
+    } else {
+        json!(["OPEN", "CLOSED"])
+    }
+}
+
+fn pr_states_json(open_only: bool, closed_only: bool) -> Value {
+    if open_only {
+        json!(["OPEN"])
+    } else if closed_only {
+        json!(["CLOSED", "MERGED"])
+    } else {
+        json!(["OPEN", "CLOSED", "MERGED"])
+    }
+}
+
+fn parse_issue_node(n: &Value) -> Item {
+    Item {
+        kind: ItemKind::Issue,
+        number: gu(n, &["number"]),
+        title: gs(n, &["title"]),
+        state: if gs(n, &["state"]) == "CLOSED" {
+            State::Closed
+        } else {
+            State::Open
+        },
+        author: author(n),
+        updated_at: gs(n, &["updatedAt"]),
+        comment_count: gu(n, &["comments", "totalCount"]) as u32,
+        labels: labels(n),
+    }
+}
+
+fn parse_pr_node(n: &Value) -> Item {
+    let raw = gs(n, &["state"]);
+    let draft = get(n, &["isDraft"]).and_then(|x| x.as_bool()).unwrap_or(false);
+    let state = if draft {
+        State::Draft
+    } else if raw == "MERGED" {
+        State::Merged
+    } else if raw == "CLOSED" {
+        State::Closed
+    } else {
+        State::Open
+    };
+    Item {
+        kind: ItemKind::PullRequest,
+        number: gu(n, &["number"]),
+        title: gs(n, &["title"]),
+        state,
+        author: author(n),
+        updated_at: gs(n, &["updatedAt"]),
+        comment_count: gu(n, &["comments", "totalCount"]) as u32,
+        labels: labels(n),
+    }
+}
+
+fn parse_page_info(conn: &Value) -> (Option<String>, bool) {
+    let has_next = get(conn, &["pageInfo", "hasNextPage"])
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let cursor = get(conn, &["pageInfo", "endCursor"])
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    (cursor, has_next)
+}
+
 impl Client {
     pub fn new(token: String) -> Self {
         let agent = ureq::AgentBuilder::new()
@@ -400,28 +504,13 @@ impl Client {
         open_only: bool,
         closed_only: bool,
     ) -> Result<ItemsPayload, String> {
-        let issue_states = if open_only {
-            json!(["OPEN"])
-        } else if closed_only {
-            json!(["CLOSED"])
-        } else {
-            json!(["OPEN", "CLOSED"])
-        };
-        let pr_states = if open_only {
-            json!(["OPEN"])
-        } else if closed_only {
-            json!(["CLOSED", "MERGED"])
-        } else {
-            json!(["OPEN", "CLOSED", "MERGED"])
-        };
-
         let data = self.post(
             Q_ITEMS,
             json!({
                 "owner": owner,
                 "name": name,
-                "issueStates": issue_states,
-                "prStates": pr_states,
+                "issueStates": issue_states_json(open_only, closed_only),
+                "prStates": pr_states_json(open_only, closed_only),
             }),
         )?;
 
@@ -435,55 +524,84 @@ impl Client {
             ..Default::default()
         };
 
-        if let Some(arr) = get(&data, &["repository", "issues", "nodes"]).and_then(|x| x.as_array()) {
-            for n in arr {
-                out.items.push(Item {
-                    kind: ItemKind::Issue,
-                    number: gu(n, &["number"]),
-                    title: gs(n, &["title"]),
-                    state: if gs(n, &["state"]) == "CLOSED" {
-                        State::Closed
-                    } else {
-                        State::Open
-                    },
-                    author: author(n),
-                    updated_at: gs(n, &["updatedAt"]),
-                    comment_count: gu(n, &["comments", "totalCount"]) as u32,
-                    labels: labels(n),
-                });
+        if let Some(issues) = get(&data, &["repository", "issues"]) {
+            let (cur, has_next) = parse_page_info(issues);
+            out.issue_cursor = cur;
+            out.issue_has_next = has_next;
+            if let Some(arr) = get(issues, &["nodes"]).and_then(|x| x.as_array()) {
+                out.items.extend(arr.iter().map(parse_issue_node));
             }
         }
 
-        if let Some(arr) =
-            get(&data, &["repository", "pullRequests", "nodes"]).and_then(|x| x.as_array())
-        {
-            for n in arr {
-                let raw = gs(n, &["state"]);
-                let draft = get(n, &["isDraft"]).and_then(|x| x.as_bool()).unwrap_or(false);
-                let state = if draft {
-                    State::Draft
-                } else if raw == "MERGED" {
-                    State::Merged
-                } else if raw == "CLOSED" {
-                    State::Closed
-                } else {
-                    State::Open
-                };
-                out.items.push(Item {
-                    kind: ItemKind::PullRequest,
-                    number: gu(n, &["number"]),
-                    title: gs(n, &["title"]),
-                    state,
-                    author: author(n),
-                    updated_at: gs(n, &["updatedAt"]),
-                    comment_count: gu(n, &["comments", "totalCount"]) as u32,
-                    labels: labels(n),
-                });
+        if let Some(prs) = get(&data, &["repository", "pullRequests"]) {
+            let (cur, has_next) = parse_page_info(prs);
+            out.pr_cursor = cur;
+            out.pr_has_next = has_next;
+            if let Some(arr) = get(prs, &["nodes"]).and_then(|x| x.as_array()) {
+                out.items.extend(arr.iter().map(parse_pr_node));
             }
         }
 
         out.items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(out)
+    }
+
+    /// 游标分页：只拉下一页 issue
+    pub fn more_issues(
+        &self,
+        owner: &str,
+        name: &str,
+        open_only: bool,
+        closed_only: bool,
+        after: &str,
+    ) -> Result<(Vec<Item>, Option<String>, bool), String> {
+        let data = self.post(
+            Q_MORE_ISSUES,
+            json!({
+                "owner": owner,
+                "name": name,
+                "states": issue_states_json(open_only, closed_only),
+                "after": after,
+            }),
+        )?;
+        let Some(conn) = get(&data, &["repository", "issues"]).filter(|x| !x.is_null()) else {
+            return Err(format!("仓库 {owner}/{name} 不存在或没有权限"));
+        };
+        let (cur, has_next) = parse_page_info(conn);
+        let items = get(conn, &["nodes"])
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().map(parse_issue_node).collect())
+            .unwrap_or_default();
+        Ok((items, cur, has_next))
+    }
+
+    /// 游标分页：只拉下一页 PR
+    pub fn more_prs(
+        &self,
+        owner: &str,
+        name: &str,
+        open_only: bool,
+        closed_only: bool,
+        after: &str,
+    ) -> Result<(Vec<Item>, Option<String>, bool), String> {
+        let data = self.post(
+            Q_MORE_PRS,
+            json!({
+                "owner": owner,
+                "name": name,
+                "states": pr_states_json(open_only, closed_only),
+                "after": after,
+            }),
+        )?;
+        let Some(conn) = get(&data, &["repository", "pullRequests"]).filter(|x| !x.is_null()) else {
+            return Err(format!("仓库 {owner}/{name} 不存在或没有权限"));
+        };
+        let (cur, has_next) = parse_page_info(conn);
+        let items = get(conn, &["nodes"])
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().map(parse_pr_node).collect())
+            .unwrap_or_default();
+        Ok((items, cur, has_next))
     }
 
     /// 详情：issue 与 PR 用同一个查询，命中哪个用哪个

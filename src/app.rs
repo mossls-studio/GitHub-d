@@ -34,8 +34,17 @@ pub enum Msg {
         res: Result<ItemsPayload, String>,
         ms: u128,
     },
+    MoreItems {
+        repo: String,
+        filter: u8,
+        kind: ItemKind,
+        res: Result<(Vec<Item>, Option<String>, bool), String>,
+        ms: u128,
+    },
     Detail {
         seq: u64,
+        repo: String,
+        number: u64,
         res: Result<Detail, String>,
         ms: u128,
     },
@@ -72,6 +81,7 @@ pub struct App {
     state_filter: StateFilter,
     items: ItemsPayload,
     items_loading: bool,
+    items_loading_more: bool,
     items_error: Option<String>,
     items_repo: String,
     items_filter: u8,
@@ -86,6 +96,7 @@ pub struct App {
     status: String,
     last_ms: Option<u128>,
     state: crate::state::State,
+    store: Arc<crate::cache::Store>,
 
     // 开发用：--shot 模式
     shot: Option<String>,
@@ -109,7 +120,10 @@ impl App {
         tx: Sender<Msg>,
         rx: Receiver<Msg>,
         state: crate::state::State,
-        cached: Option<crate::cache::Cache>,
+        store: Arc<crate::cache::Store>,
+        cached_repos: Option<(String, Vec<Repo>)>,
+        cached_items: Option<ItemsPayload>,
+        prefetch_repo: Option<String>,
         ctx_slot: Arc<OnceLock<egui::Context>>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
@@ -142,6 +156,7 @@ impl App {
             state_filter: StateFilter::Open,
             items: ItemsPayload::default(),
             items_loading: false,
+            items_loading_more: false,
             items_error: None,
             items_repo: String::new(),
             items_filter: 0,
@@ -154,6 +169,7 @@ impl App {
             status: "正在读取本机凭据…".to_string(),
             last_ms: None,
             state,
+            store,
             shot,
             shot_delay: Duration::from_millis(shot_delay_ms),
             shot_requested: false,
@@ -165,10 +181,10 @@ impl App {
             frame_count: 0,
         };
 
-        if let Some(c) = cached {
-            if !c.repos.is_empty() {
-                app.login = c.login;
-                app.repos = c.repos;
+        if let Some((login, repos)) = cached_repos {
+            if !repos.is_empty() {
+                app.login = login;
+                app.repos = repos;
                 let idx = match app.force_repo.clone() {
                     Some(fr) => app.force_select(&fr),
                     None => match app.state.last_repo.clone() {
@@ -182,13 +198,16 @@ impl App {
                 };
                 app.selected_repo = Some(idx);
                 let cur_full = app.repos[idx].name_with_owner.clone();
-                if !c.items_repo.is_empty()
-                    && c.items_repo.eq_ignore_ascii_case(&cur_full)
-                    && !c.items.items.is_empty()
-                {
-                    app.items = c.items;
-                    app.items_repo = cur_full;
-                    app.items_filter = 0;
+                if let Some(payload) = cached_items {
+                    if prefetch_repo
+                        .as_deref()
+                        .map(|p| p.eq_ignore_ascii_case(&cur_full))
+                        .unwrap_or(true)
+                    {
+                        app.items = payload;
+                        app.items_repo = cur_full;
+                        app.items_filter = 0;
+                    }
                 }
                 app.status = "已显示缓存 · 正在后台刷新…".to_string();
             }
@@ -267,7 +286,8 @@ impl App {
                         } else {
                             self.selected_repo = None;
                         }
-                        self.save_cache();
+                        self.store
+                            .save_repos(self.login.clone(), self.repos.clone());
                     }
                     Err(e) => {
                         self.repos_error = Some(e.clone());
@@ -298,9 +318,10 @@ impl App {
                 {
                     return;
                 }
-                self.items_repo = repo;
+                self.items_repo = repo.clone();
                 self.items_filter = filter;
                 self.items_loading = false;
+                self.items_loading_more = false;
                 self.last_ms = Some(ms);
                 match res {
                     Ok(payload) => {
@@ -309,11 +330,9 @@ impl App {
                             "{} 个 issue · {} 个 PR · {} ms · 1 次 GraphQL 请求",
                             payload.issue_total, payload.pr_total, ms
                         );
-                        self.items = payload;
+                        self.items = payload.clone();
                         crate::timing::mark("issue/PR 列表已到达（界面收到）");
-                        if filter == 0 {
-                            self.save_cache();
-                        }
+                        self.store.save_items(repo, filter, payload);
                     }
                     Err(e) => {
                         self.items_error = Some(e.clone());
@@ -321,7 +340,66 @@ impl App {
                     }
                 }
             }
-            Msg::Detail { seq, res, ms } => {
+            Msg::MoreItems {
+                repo,
+                filter,
+                kind,
+                res,
+                ms,
+            } => {
+                let cur_repo = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                    .unwrap_or_default();
+                if (!cur_repo.is_empty() && !repo.eq_ignore_ascii_case(&cur_repo))
+                    || filter != self.filter_code()
+                {
+                    return;
+                }
+                self.items_loading_more = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok((more, cursor, has_next)) => {
+                        let added = more.len();
+                        for it in more {
+                            if !self
+                                .items
+                                .items
+                                .iter()
+                                .any(|x| x.kind == it.kind && x.number == it.number)
+                            {
+                                self.items.items.push(it);
+                            }
+                        }
+                        self.items
+                            .items
+                            .sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                        match kind {
+                            ItemKind::Issue => {
+                                self.items.issue_cursor = cursor;
+                                self.items.issue_has_next = has_next;
+                            }
+                            ItemKind::PullRequest => {
+                                self.items.pr_cursor = cursor;
+                                self.items.pr_has_next = has_next;
+                            }
+                        }
+                        self.status = format!("追加 {} 条 · {} ms", added, ms);
+                        self.store.save_items(repo, filter, self.items.clone());
+                    }
+                    Err(e) => {
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::Detail {
+                seq,
+                repo,
+                number,
+                res,
+                ms,
+            } => {
                 if seq != self.detail_seq {
                     return;
                 }
@@ -331,7 +409,8 @@ impl App {
                     Ok(d) => {
                         self.detail_error = None;
                         self.status = format!("#{} 详情 · {} ms · 1 次 GraphQL 请求", d.number, ms);
-                        self.detail = Some(d);
+                        self.detail = Some(d.clone());
+                        self.store.save_detail(repo, number, d);
                     }
                     Err(e) => {
                         self.detail_error = Some(e.clone());
@@ -357,23 +436,6 @@ impl App {
                 ms: t0.elapsed().as_millis(),
             });
             ctx.request_repaint();
-        });
-    }
-
-    fn save_cache(&self) {
-        if self.repos.is_empty() {
-            return;
-        }
-        let (items_repo, items) = if self.items_filter == 0 && !self.items.items.is_empty() {
-            (self.items_repo.clone(), self.items.clone())
-        } else {
-            (String::new(), ItemsPayload::default())
-        };
-        crate::cache::save_async(crate::cache::Cache {
-            login: self.login.clone(),
-            repos: self.repos.clone(),
-            items_repo,
-            items,
         });
     }
 
@@ -419,6 +481,73 @@ impl App {
         });
     }
 
+    fn request_more(&mut self) {
+        if self.items_loading || self.items_loading_more {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (kind, cursor) = match self.tab {
+            Tab::Issues => (
+                ItemKind::Issue,
+                self.items
+                    .issue_has_next
+                    .then(|| self.items.issue_cursor.clone())
+                    .flatten(),
+            ),
+            Tab::PullRequests => (
+                ItemKind::PullRequest,
+                self.items
+                    .pr_has_next
+                    .then(|| self.items.pr_cursor.clone())
+                    .flatten(),
+            ),
+        };
+        let Some(after) = cursor else {
+            return;
+        };
+
+        let (owner, name) = (repo.owner.clone(), repo.name.clone());
+        let full = repo.name_with_owner.clone();
+        let (open_only, closed_only) = match self.state_filter {
+            StateFilter::Open => (true, false),
+            StateFilter::Closed => (false, true),
+            StateFilter::All => (false, false),
+        };
+        let filter = self.filter_code();
+        self.items_loading_more = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = match kind {
+                ItemKind::Issue => client.more_issues(&owner, &name, open_only, closed_only, &after),
+                ItemKind::PullRequest => client.more_prs(&owner, &name, open_only, closed_only, &after),
+            };
+            let _ = tx.send(Msg::MoreItems {
+                repo: full,
+                filter,
+                kind,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_all(&mut self) {
+        self.request_repos();
+        if self.selected_repo.is_some() {
+            self.request_items();
+        }
+        if let Some(n) = self.selected_item {
+            self.request_detail(n);
+        }
+    }
+
     fn request_detail(&mut self, number: u64) {
         let Some(client) = self.client.clone() else {
             return;
@@ -427,6 +556,7 @@ impl App {
             return;
         };
         let (owner, name) = (repo.owner.clone(), repo.name.clone());
+        let full = repo.name_with_owner.clone();
 
         self.detail_loading = true;
         self.detail_error = None;
@@ -438,6 +568,8 @@ impl App {
             let res = client.detail(&owner, &name, number);
             let _ = tx.send(Msg::Detail {
                 seq,
+                repo: full,
+                number,
                 res,
                 ms: t0.elapsed().as_millis(),
             });
@@ -492,8 +624,16 @@ impl App {
         if prefetched {
             crate::timing::mark("命中启动预取，不重复请求列表");
         } else {
-            self.items = ItemsPayload::default();
-            self.items_error = None;
+            if let Some(cached) = self.store.load_items(&full, self.filter_code()) {
+                self.items = cached;
+                self.items_repo = full.clone();
+                self.items_filter = self.filter_code();
+                self.items_error = None;
+                self.status = "已显示缓存 · 正在刷新…".to_string();
+            } else {
+                self.items = ItemsPayload::default();
+                self.items_error = None;
+            }
             self.request_items();
         }
 
@@ -503,7 +643,12 @@ impl App {
 
     fn open_item(&mut self, number: u64) {
         self.selected_item = Some(number);
-        self.detail = None;
+        let cached = self
+            .selected_repo
+            .and_then(|i| self.repos.get(i))
+            .and_then(|r| self.store.load_detail(&r.name_with_owner, number));
+        self.detail = cached;
+        self.detail_error = None;
         self.request_detail(number);
     }
 
@@ -653,13 +798,7 @@ impl App {
             self.toggle_theme();
         }
         if want_refresh {
-            self.request_repos();
-            if self.selected_repo.is_some() {
-                self.request_items();
-            }
-            if let Some(n) = self.selected_item {
-                self.request_detail(n);
-            }
+            self.refresh_all();
         }
     }
 
@@ -833,16 +972,71 @@ impl App {
             }
 
             let selected = self.selected_item;
-            ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show_rows(ui, ITEM_ROW_H, visible.len(), |ui, range| {
-                    for i in range {
-                        let it = visible[i];
-                        if draw_item_row(ui, it, selected == Some(it.number), t).clicked() {
-                            clicked_item = Some(it.number);
-                        }
+            let (has_next, total_for_tab, loaded_for_tab) = match self.tab {
+                Tab::Issues => (
+                    self.items.issue_has_next,
+                    self.items.issue_total,
+                    self.items
+                        .items
+                        .iter()
+                        .filter(|it| it.kind == ItemKind::Issue)
+                        .count(),
+                ),
+                Tab::PullRequests => (
+                    self.items.pr_has_next,
+                    self.items.pr_total,
+                    self.items
+                        .items
+                        .iter()
+                        .filter(|it| it.kind == ItemKind::PullRequest)
+                        .count(),
+                ),
+            };
+            let mut want_more = false;
+            let footer_h = if has_next || self.items_loading_more { 40.0 } else { 0.0 };
+            let list_h = (ui.available_height() - footer_h).max(120.0);
+
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), list_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show_rows(ui, ITEM_ROW_H, visible.len(), |ui, range| {
+                            for i in range {
+                                let it = visible[i];
+                                if draw_item_row(ui, it, selected == Some(it.number), t).clicked()
+                                {
+                                    clicked_item = Some(it.number);
+                                }
+                            }
+                        });
+                },
+            );
+
+            if has_next || self.items_loading_more {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(format!("已加载 {} / {} 条", loaded_for_tab, total_for_tab))
+                            .font(prop(12.0))
+                            .color(t.fg_muted),
+                    );
+                    ui.add_space(10.0);
+                    let label = if self.items_loading_more {
+                        "加载中…"
+                    } else {
+                        "加载更多"
+                    };
+                    if primer_button(ui, label, t, false).clicked() && !self.items_loading_more {
+                        want_more = true;
                     }
                 });
+            }
+            if want_more {
+                self.request_more();
+            }
         });
 
         if let Some(tab) = want_tab {
@@ -851,6 +1045,19 @@ impl App {
         if let Some(f) = want_filter {
             if self.state_filter != f {
                 self.state_filter = f;
+                if let Some(full) = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                {
+                    if let Some(cached) = self.store.load_items(&full, self.filter_code()) {
+                        self.items = cached;
+                        self.items_repo = full;
+                        self.items_filter = self.filter_code();
+                        self.items_error = None;
+                        self.status = "已显示缓存 · 正在刷新…".to_string();
+                    }
+                }
                 self.request_items();
             }
         }
@@ -1119,13 +1326,23 @@ impl eframe::App for App {
         self.maybe_shoot();
 
         // 兜底重绘：后台线程已通过 ctx_slot 主动唤醒，这里仅作低频保险
-        if self.repos_loading || self.items_loading || self.detail_loading {
+        if self.repos_loading
+            || self.items_loading
+            || self.items_loading_more
+            || self.detail_loading
+        {
             self.ctx
                 .request_repaint_after(Duration::from_millis(200));
         }
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.selected_item = None;
+        }
+        if ui.input(|i| {
+            i.key_pressed(egui::Key::F5)
+                || (i.modifiers.command && i.key_pressed(egui::Key::R))
+        }) {
+            self.refresh_all();
         }
 
         let t = self.theme.clone();

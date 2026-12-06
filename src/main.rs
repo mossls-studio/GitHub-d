@@ -202,18 +202,22 @@ fn main() -> eframe::Result<()> {
     // 关键：取 token + 拉数据在窗口初始化之前就起线程，
     // 网络耗时和 eframe/winit/glow 的初始化重叠，而不是排队
     let st = state::load();
-    let cached = cache::load();
-    if cached.is_some() {
-        timing::mark("本地缓存已读");
+    let store = Arc::new(cache::Store::open());
+    let cached_repos = store.load_repos();
+    if cached_repos.is_some() {
+        timing::mark("本地 SQLite 缓存已读");
     }
     let prefetch_repo = force_repo
         .clone()
         .or_else(|| st.last_repo.clone())
         .or_else(|| {
-            cached
+            cached_repos
                 .as_ref()
-                .and_then(|c| c.repos.first().map(|r| r.name_with_owner.clone()))
+                .and_then(|(_, repos)| repos.first().map(|r| r.name_with_owner.clone()))
         });
+    let cached_items = prefetch_repo
+        .as_deref()
+        .and_then(|full| store.load_items(full, 0));
 
     let ctx_slot: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let (tx, rx) = channel();
@@ -289,7 +293,10 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let cached_for_app = cached.clone();
+    let store_for_app = store.clone();
+    let cached_repos_for_app = cached_repos.clone();
+    let cached_items_for_app = cached_items.clone();
+    let prefetch_repo_for_app = prefetch_repo.clone();
     let ctx_slot_for_app = ctx_slot.clone();
     eframe::run_native(
         "github-d",
@@ -307,7 +314,10 @@ fn main() -> eframe::Result<()> {
                 tx.clone(),
                 rx,
                 st.clone(),
-                cached_for_app.clone(),
+                store_for_app.clone(),
+                cached_repos_for_app.clone(),
+                cached_items_for_app.clone(),
+                prefetch_repo_for_app.clone(),
                 ctx_slot_for_app.clone(),
             )))
         }),
