@@ -15,6 +15,7 @@ pub struct MdContext<'a> {
     pub repo_base: Option<(&'a str, &'a str, &'a str)>,
     pub images: Option<&'a mut ImageStore>,
     pub dark: bool,
+    pub hard_breaks: bool,
 }
 
 impl Default for MdContext<'_> {
@@ -23,8 +24,15 @@ impl Default for MdContext<'_> {
             repo_base: None,
             images: None,
             dark: true,
+            hard_breaks: true,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ImgDim {
+    Px(f32),
+    Percent(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -32,8 +40,8 @@ struct ImgItem {
     src: String,
     alt: String,
     href: Option<String>,
-    width: Option<f32>,
-    height: Option<f32>,
+    width: Option<ImgDim>,
+    height: Option<ImgDim>,
 }
 
 struct LinkSpan {
@@ -340,8 +348,49 @@ pub fn render_with(ui: &mut Ui, text: &str, t: &Theme, ctx: &mut MdContext<'_>) 
             continue;
         }
 
-        // 处理单行内嵌容器开闭（如 <p align="center">文本</p>）
+        // 处理单行内嵌容器开闭（如 <p align="center">文本</p>），README 模式下合并连续软换行
         let line_center = is_center_open(&low);
+        if !ctx.hard_breaks
+            && !line_center
+            && !low.contains("<br")
+            && !is_container_close(&low)
+        {
+            let mut merged = trimmed.to_string();
+            let mut j = idx + 1;
+            while j < lines.len() {
+                let next_tr = lines[j].trim();
+                if !is_plain_continuation_line(next_tr, lines.get(j + 1).copied()) {
+                    break;
+                }
+                let joiner = if ends_cjk(&merged) && starts_cjk(next_tr) {
+                    ""
+                } else {
+                    " "
+                };
+                merged.push_str(joiner);
+                merged.push_str(next_tr);
+                j += 1;
+            }
+            let converted = html_inline_to_md(&merged);
+            for sub in converted.split('\n') {
+                let s = sub.trim();
+                if !s.is_empty() {
+                    paragraph_ex(
+                        ui,
+                        s,
+                        prop(14.0),
+                        t,
+                        0.0,
+                        t.fg_default,
+                        center_depth > 0,
+                        ctx.repo_base,
+                    );
+                }
+            }
+            idx = j;
+            continue;
+        }
+
         let converted = html_inline_to_md(trimmed);
         for sub in converted.split('\n') {
             let s = sub.trim();
@@ -1463,15 +1512,79 @@ fn parse_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
-fn parse_px(tag: &str, attr: &str) -> Option<f32> {
+fn parse_dim(tag: &str, attr: &str) -> Option<ImgDim> {
     let raw = parse_attr(tag, attr)?;
-    let num: String = raw
-        .trim()
+    let s = raw.trim();
+    if let Some(pct) = s.strip_suffix('%') {
+        let val = pct.trim().parse::<f32>().ok()?;
+        if val > 0.0 {
+            return Some(ImgDim::Percent((val / 100.0).clamp(0.05, 1.0)));
+        }
+        return None;
+    }
+    let num: String = s
         .trim_end_matches("px")
+        .trim()
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    num.parse::<f32>().ok().filter(|v| *v > 0.0)
+    num.parse::<f32>().ok().filter(|v| *v > 0.0).map(ImgDim::Px)
+}
+
+fn is_cjk_char(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
+fn ends_cjk(s: &str) -> bool {
+    s.chars().last().map(is_cjk_char).unwrap_or(false)
+}
+
+fn starts_cjk(s: &str) -> bool {
+    s.chars().next().map(is_cjk_char).unwrap_or(false)
+}
+
+fn is_plain_continuation_line(trimmed: &str, next_line: Option<&str>) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with("```")
+        || trimmed.starts_with("---")
+        || trimmed.starts_with("***")
+        || trimmed.starts_with("___")
+        || trimmed.starts_with('>')
+        || low.starts_with("<details")
+        || low.contains("<picture")
+        || low == "<hr>"
+        || low == "<hr/>"
+        || low == "<hr />"
+        || low.contains("<br")
+        || is_center_open(&low)
+        || is_container_close(&low)
+        || is_pure_container_tag(trimmed)
+        || parse_html_heading(trimmed).is_some()
+        || try_parse_image_only_line(trimmed).is_some()
+    {
+        return false;
+    }
+    if trimmed.contains('|') && next_line.map(is_table_separator).unwrap_or(false) {
+        return false;
+    }
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) {
+        let next_ch = trimmed[hashes..].chars().next();
+        if next_ch == Some(' ') || next_ch.map(|c| c != '#' && !c.is_ascii_digit()).unwrap_or(false) {
+            return false;
+        }
+    }
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return false;
+    }
+    let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len > 0 && trimmed[digits_len..].starts_with(". ") {
+        return false;
+    }
+    true
 }
 
 fn parse_picture_block(block: &str, dark: bool) -> Option<ImgItem> {
@@ -1517,8 +1630,8 @@ fn parse_picture_block(block: &str, dark: bool) -> Option<ImgItem> {
             if let Some(a) = parse_attr(tag, "alt") {
                 alt = a;
             }
-            width = parse_px(tag, "width");
-            height = parse_px(tag, "height");
+            width = parse_dim(tag, "width");
+            height = parse_dim(tag, "height");
         }
         i = lt + rel_gt + 1;
     }
@@ -1616,8 +1729,8 @@ fn try_parse_image_only_line(line: &str) -> Option<Vec<ImgItem>> {
                         src,
                         alt: parse_attr(tag, "alt").unwrap_or_default(),
                         href: None,
-                        width: parse_px(tag, "width"),
-                        height: parse_px(tag, "height"),
+                        width: parse_dim(tag, "width"),
+                        height: parse_dim(tag, "height"),
                     });
                     rest = &rest[gt + 1..];
                     continue;
@@ -1637,8 +1750,8 @@ fn try_parse_image_only_line(line: &str) -> Option<Vec<ImgItem>> {
                                     src,
                                     alt: parse_attr(img_tag, "alt").unwrap_or_default(),
                                     href,
-                                    width: parse_px(img_tag, "width"),
-                                    height: parse_px(img_tag, "height"),
+                                    width: parse_dim(img_tag, "width"),
+                                    height: parse_dim(img_tag, "height"),
                                 });
                                 rest = &after_a[close_a + 4..];
                                 continue;
@@ -1702,7 +1815,15 @@ fn render_image_row(
         match state {
             ImgRef::Ready { tex, size } => {
                 let [nw, nh] = size;
-                let (mut w, mut h) = match (item.width, item.height) {
+                let w_val = item.width.map(|d| match d {
+                    ImgDim::Px(px) => px,
+                    ImgDim::Percent(p) => avail_w * p,
+                });
+                let h_val = item.height.map(|d| match d {
+                    ImgDim::Px(px) => px,
+                    ImgDim::Percent(p) => max_h * p,
+                });
+                let (mut w, mut h) = match (w_val, h_val) {
                     (Some(w), Some(h)) => (w, h),
                     (Some(w), None) => (w, nh * (w / nw.max(1.0))),
                     (None, Some(h)) => (nw * (h / nh.max(1.0)), h),
@@ -1971,4 +2092,25 @@ fn decode_html_entities(s: &str) -> String {
         .replace("&#39;", "'")
         .replace("&apos;", "'")
         .replace("&nbsp;", " ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_img_dim_percent_and_px() {
+        assert_eq!(
+            parse_dim(r#"<img width="100%" src="a.png">"#, "width"),
+            Some(ImgDim::Percent(1.0))
+        );
+        assert_eq!(
+            parse_dim(r#"<img width="50%" src="a.png">"#, "width"),
+            Some(ImgDim::Percent(0.5))
+        );
+        assert_eq!(
+            parse_dim(r#"<img width="128" src="a.png">"#, "width"),
+            Some(ImgDim::Px(128.0))
+        );
+    }
 }

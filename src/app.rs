@@ -3024,6 +3024,7 @@ impl App {
                                         )),
                                         images: Some(&mut self.images),
                                         dark: t.mode == Mode::Dark,
+                                        hard_breaks: false,
                                     };
                                     if let Some(tr) = &tr_readme {
                                         md::render_with(ui, tr, t, &mut md_ctx);
@@ -4243,6 +4244,7 @@ impl App {
                                     .map(|r| (r.owner.as_str(), r.name.as_str(), branch_ref.as_str())),
                                 images: Some(&mut self.images),
                                 dark: t.mode == Mode::Dark,
+                                hard_breaks: true,
                             };
 
                             ui.add_space(12.0);
