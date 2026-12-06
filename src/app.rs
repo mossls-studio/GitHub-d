@@ -98,8 +98,9 @@ pub enum Msg {
     },
     Avatar(Result<Vec<u8>, String>),
     Translated {
+        gen: u64,
         key: String,
-        text: String,
+        res: Result<String, String>,
     },
     TranslateTest {
         res: Result<String, String>,
@@ -114,6 +115,19 @@ pub enum Msg {
         repo: String,
         path: String,
         res: Result<RepoObject, String>,
+    },
+    RepoBranches {
+        repo: String,
+        res: Result<Vec<String>, String>,
+    },
+    BranchRoot {
+        repo: String,
+        branch: String,
+        res: Result<(Vec<TreeEntry>, Option<String>, String), String>,
+    },
+    RepoReleases {
+        repo: String,
+        res: Result<Vec<ReleaseItem>, String>,
     },
     ProfileData(Result<UserProfile, String>),
     StarsData(Result<Vec<StarredRepo>, String>),
@@ -143,6 +157,13 @@ enum SettingsTab {
 enum DetailTab {
     Conversation,
     Files,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailView {
+    Item,
+    File,
+    Releases,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -185,7 +206,8 @@ pub struct App {
     settings_tab: SettingsTab,
     translator: Arc<crate::translate::Translator>,
     images: crate::img::ImageStore,
-    trans_tx: Sender<(String, crate::translate::TranslateConfig, String)>,
+    trans_tx: Sender<(u64, String, crate::translate::TranslateConfig, String)>,
+    trans_gen: u64,
     trans_mem: HashMap<String, String>,
     trans_pending: HashSet<String>,
     trans_test_input: String,
@@ -197,9 +219,19 @@ pub struct App {
     repo_home_repo: String,
     repo_home_loading: bool,
     repo_home_error: Option<String>,
+    active_branch: String,
+    branches: Vec<String>,
+    branches_loading: bool,
+    branch_menu_open: bool,
+    branch_btn_rect: Option<Rect>,
+    releases: Vec<ReleaseItem>,
+    releases_loading: bool,
+    releases_error: Option<String>,
     code_path: String,
     code_entries: Vec<TreeEntry>,
     code_file: Option<(String, Option<String>, bool, u64)>,
+    selected_file_path: Option<String>,
+    file_preview_md: bool,
     code_loading: bool,
 
     profile_tab: ProfileTab,
@@ -241,11 +273,13 @@ pub struct App {
     selected_item: Option<u64>,
 
     detail: Option<Detail>,
+    detail_view: DetailView,
     detail_loading: bool,
     detail_error: Option<String>,
     detail_seq: u64,
     detail_tab: DetailTab,
     detail_wide: bool,
+    comment_collapsed: bool,
     pr_files_loading: bool,
     pr_files_error: Option<String>,
     pr_files_seq: u64,
@@ -352,21 +386,22 @@ impl App {
 
         let translator = Arc::new(crate::translate::Translator::new());
         let (trans_tx, trans_rx) =
-            channel::<(String, crate::translate::TranslateConfig, String)>();
-        {
+            channel::<(u64, String, crate::translate::TranslateConfig, String)>();
+        let trans_rx = Arc::new(std::sync::Mutex::new(trans_rx));
+        for _ in 0..3 {
             let translator = translator.clone();
             let msg_tx = tx.clone();
             let wakeup_ctx = ctx.clone();
-            std::thread::spawn(move || {
-                while let Ok((key, cfg, text)) = trans_rx.recv() {
-                    if let Ok(translated) = translator.translate(&cfg, &text) {
-                        let _ = msg_tx.send(Msg::Translated {
-                            key,
-                            text: translated,
-                        });
-                        wakeup_ctx.request_repaint();
-                    }
-                }
+            let rx = trans_rx.clone();
+            std::thread::spawn(move || loop {
+                let job = {
+                    let Ok(guard) = rx.lock() else { break };
+                    guard.recv().ok()
+                };
+                let Some((gen, key, cfg, text)) = job else { break };
+                let res = translator.translate(&cfg, &text);
+                let _ = msg_tx.send(Msg::Translated { gen, key, res });
+                wakeup_ctx.request_repaint();
             });
         }
 
@@ -404,6 +439,7 @@ impl App {
             translator,
             images: crate::img::ImageStore::new(),
             trans_tx,
+            trans_gen: 0,
             trans_mem: HashMap::new(),
             trans_pending: HashSet::new(),
             trans_test_input: "Fast native GitHub desktop client built with Rust and egui.".to_string(),
@@ -414,9 +450,19 @@ impl App {
             repo_home_repo: String::new(),
             repo_home_loading: false,
             repo_home_error: None,
+            active_branch: String::new(),
+            branches: Vec::new(),
+            branches_loading: false,
+            branch_menu_open: false,
+            branch_btn_rect: None,
+            releases: Vec::new(),
+            releases_loading: false,
+            releases_error: None,
             code_path: String::new(),
             code_entries: Vec::new(),
             code_file: None,
+            selected_file_path: None,
+            file_preview_md: false,
             code_loading: false,
             profile_tab: ProfileTab::Overview,
             profile: None,
@@ -454,11 +500,13 @@ impl App {
             item_filter: String::new(),
             selected_item: None,
             detail: None,
+            detail_view: DetailView::Item,
             detail_loading: false,
             detail_error: None,
             detail_seq: 0,
             detail_tab: DetailTab::Conversation,
             detail_wide: false,
+            comment_collapsed: false,
             pr_files_loading: false,
             pr_files_error: None,
             pr_files_seq: 0,
@@ -1016,10 +1064,20 @@ impl App {
                     }
                 }
             }
-            Msg::Translated { key, text } => {
+            Msg::Translated { gen, key, res } => {
                 self.trans_pending.remove(&key);
-                self.store.save_translation(key.clone(), text.clone());
-                self.trans_mem.insert(key, text);
+                if gen != self.trans_gen {
+                    return;
+                }
+                match res {
+                    Ok(text) => {
+                        self.store.save_translation(key.clone(), text.clone());
+                        self.trans_mem.insert(key, text);
+                    }
+                    Err(e) => {
+                        self.status = format!("翻译失败：{e}");
+                    }
+                }
             }
             Msg::TranslateTest { res, ms } => {
                 self.trans_test_loading = false;
@@ -1048,6 +1106,9 @@ impl App {
                         self.repo_home_error = None;
                         if self.code_path.is_empty() && self.code_file.is_none() {
                             self.code_entries = home.entries.clone();
+                        }
+                        if self.active_branch.is_empty() {
+                            self.active_branch = home.default_branch.clone();
                         }
                         self.repo_home = Some(home.clone());
                         self.repo_home_repo = repo.clone();
@@ -1086,10 +1147,78 @@ impl App {
                         is_binary,
                         size,
                     }) => {
-                        self.code_file = Some((path, text, is_binary, size));
+                        self.code_file = Some((path.clone(), text, is_binary, size));
+                        self.selected_file_path = Some(path);
+                        self.file_preview_md = false;
+                        self.detail_view = DetailView::File;
+                        self.state
+                            .layout
+                            .current_root_mut()
+                            .ensure_panel_focused(crate::dock::PanelKind::Detail);
                     }
                     Err(e) => {
                         self.status = e;
+                    }
+                }
+            }
+            Msg::RepoBranches { repo, res } => {
+                let cur = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                    .unwrap_or_default();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case(&repo) {
+                    return;
+                }
+                self.branches_loading = false;
+                match res {
+                    Ok(list) => self.branches = list,
+                    Err(e) => self.status = e,
+                }
+            }
+            Msg::BranchRoot { repo, branch, res } => {
+                let cur = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                    .unwrap_or_default();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case(&repo) {
+                    return;
+                }
+                self.repo_home_loading = false;
+                match res {
+                    Ok((entries, readme, readme_name)) => {
+                        self.active_branch = branch;
+                        self.code_path.clear();
+                        self.code_entries = entries.clone();
+                        self.code_file = None;
+                        self.selected_file_path = None;
+                        if let Some(h) = &mut self.repo_home {
+                            h.entries = entries;
+                            h.readme = readme;
+                            h.readme_name = readme_name;
+                        }
+                    }
+                    Err(e) => self.status = e,
+                }
+            }
+            Msg::RepoReleases { repo, res } => {
+                let cur = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                    .unwrap_or_default();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case(&repo) {
+                    return;
+                }
+                self.releases_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.releases_error = None;
+                        self.releases = list;
+                    }
+                    Err(e) => {
+                        self.releases_error = Some(e);
                     }
                 }
             }
@@ -1703,16 +1832,18 @@ impl App {
             self.trans_pending.insert(key.clone());
             let _ = self
                 .trans_tx
-                .send((key, cfg.clone(), text.to_string()));
+                .send((self.trans_gen, key, cfg.clone(), text.to_string()));
         }
         None
     }
 
     fn clear_translations(&mut self) {
+        self.trans_gen = self.trans_gen.wrapping_add(1);
         self.trans_mem.clear();
         self.trans_pending.clear();
         self.store.clear_translations();
-        self.status = "已清空本地翻译缓存".to_string();
+        self.status = "已清空本地翻译缓存，正在重新翻译…".to_string();
+        self.ctx.request_repaint();
     }
 
     fn request_repo_home(&mut self) {
@@ -1754,10 +1885,15 @@ impl App {
             repo.name.clone(),
             repo.name_with_owner.clone(),
         );
-        let expr = if path.is_empty() {
-            "HEAD:".to_string()
+        let branch = if self.active_branch.is_empty() {
+            "HEAD"
         } else {
-            format!("HEAD:{path}")
+            self.active_branch.as_str()
+        };
+        let expr = if path.is_empty() {
+            format!("{branch}:")
+        } else {
+            format!("{branch}:{path}")
         };
         self.code_loading = true;
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -1768,6 +1904,74 @@ impl App {
                 path,
                 res,
             });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_branches(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        self.branches_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.repo_branches(&owner, &name);
+            let _ = tx.send(Msg::RepoBranches { repo: full, res });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_branch_root(&mut self, branch: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        self.repo_home_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.repo_branch_root(&owner, &name, &branch);
+            let _ = tx.send(Msg::BranchRoot {
+                repo: full,
+                branch,
+                res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_releases(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        self.releases_loading = true;
+        self.releases_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.repo_releases(&owner, &name);
+            let _ = tx.send(Msg::RepoReleases { repo: full, res });
             ctx.request_repaint();
         });
     }
@@ -1894,12 +2098,20 @@ impl App {
         self.selected_repo = Some(idx);
         self.selected_item = None;
         self.detail = None;
+        self.detail_view = DetailView::Item;
         self.detail_error = None;
         self.code_path.clear();
         self.code_file = None;
+        self.selected_file_path = None;
+        self.active_branch.clear();
+        self.branches.clear();
+        self.branch_menu_open = false;
+        self.releases.clear();
+        self.releases_error = None;
         self.repo_home_error = None;
         if let Some(cached_home) = self.store.load_repo_home(&full) {
             self.code_entries = cached_home.entries.clone();
+            self.active_branch = cached_home.default_branch.clone();
             self.repo_home = Some(cached_home);
             self.repo_home_repo = full.clone();
         } else {
@@ -1949,6 +2161,8 @@ impl App {
 
     fn open_item(&mut self, number: u64) {
         self.selected_item = Some(number);
+        self.selected_file_path = None;
+        self.detail_view = DetailView::Item;
         self.state
             .layout
             .current_root_mut()
@@ -2202,16 +2416,6 @@ impl App {
                         {
                             want_focus_panel = Some(crate::dock::PanelKind::Search);
                         }
-
-                        let filter_w = (ui.available_width() - 28.0).clamp(90.0, 190.0);
-                        ui.add(
-                            TextEdit::singleline(&mut self.item_filter)
-                                .hint_text("筛选标题 / 作者 / #号")
-                                .desired_width(filter_w),
-                        );
-                        let (r, _) =
-                            ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
-                        icons::search(&ui.painter_at(r), r.center(), 7.0, t.fg_muted);
                     });
                 });
             });
@@ -2473,6 +2677,12 @@ impl App {
                     if primer_button(ui, "新建 Issue", t, true).clicked() {
                         want_new_issue = true;
                     }
+                    let fw = (ui.available_width() - 8.0).clamp(100.0, 190.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.item_filter)
+                            .hint_text("筛选标题 / 作者 / #号")
+                            .desired_width(fw),
+                    );
                 });
             });
             if want_new_issue {
@@ -2530,7 +2740,7 @@ impl App {
                             .color(t.fg_muted),
                     );
                     ui.label(
-                        RichText::new("换个状态筛选，或清空右上角的筛选框")
+                        RichText::new("换个状态筛选，或清空上方筛选框")
                             .font(prop(12.5))
                             .color(t.fg_subtle),
                     );
@@ -2695,6 +2905,13 @@ impl App {
         let mut want_back_root = false;
         let mut want_back_dir = false;
         let mut want_refresh_home = false;
+        let mut want_toggle_branch_menu = false;
+        let mut want_open_releases = false;
+        let cur_branch = if self.active_branch.is_empty() {
+            home.default_branch.clone()
+        } else {
+            self.active_branch.clone()
+        };
 
         let tr_desc = if self.state.translate.enabled
             && self.state.translate.repo_desc
@@ -2743,11 +2960,18 @@ impl App {
                                             .font(prop(11.5))
                                             .color(t.fg_muted),
                                     );
-                                    ui.label(
-                                        RichText::new(format!("  分支: {}", home.default_branch))
-                                            .font(mono(11.5))
-                                            .color(t.accent_fg),
-                                    );
+                                    ui.add_space(6.0);
+                                    let br_resp = chip_button(
+                                        ui,
+                                        &format!("分支: {cur_branch}"),
+                                        self.branch_menu_open,
+                                        t,
+                                    )
+                                    .on_hover_text("点击切换分支");
+                                    self.branch_btn_rect = Some(br_resp.rect);
+                                    if br_resp.clicked() {
+                                        want_toggle_branch_menu = true;
+                                    }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if compact_button(ui, "复制 Clone 地址", t, false).clicked()
                                         {
@@ -2808,20 +3032,72 @@ impl App {
                                     }
                                     if let Some(rel) = &home.latest_release {
                                         ui.label(
-                                            RichText::new(format!("·  Release {rel}"))
-                                                .font(mono(11.5))
-                                                .color(t.open),
+                                            RichText::new("·")
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
                                         );
+                                        let rel_txt = format!("Release {rel}");
+                                        let rel_w = md::text_width(ui.painter(), &rel_txt, &mono(11.5)) + 14.0;
+                                        let (rel_r, rel_resp) = ui.allocate_exact_size(
+                                            vec2(rel_w, 20.0),
+                                            Sense::click(),
+                                        );
+                                        let rp = ui.painter_at(rel_r);
+                                        rp.rect_filled(
+                                            rel_r,
+                                            CornerRadius::same(10),
+                                            if rel_resp.hovered() {
+                                                t.btn_bg_hover
+                                            } else {
+                                                t.success_muted
+                                            },
+                                        );
+                                        rp.rect_stroke(
+                                            rel_r,
+                                            CornerRadius::same(10),
+                                            Stroke::new(
+                                                1.0,
+                                                if rel_resp.hovered() { t.open } else { t.border_muted },
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                        rp.text(
+                                            rel_r.center(),
+                                            Align2::CENTER_CENTER,
+                                            rel_txt,
+                                            mono(11.5),
+                                            t.open,
+                                        );
+                                        if rel_resp.on_hover_text("点击在详情面板查看 Releases").clicked() {
+                                            want_open_releases = true;
+                                        }
                                     }
                                     if !home.homepage_url.is_empty() {
-                                        ui.add(
+                                        ui.label(
+                                            RichText::new("·")
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                        );
+                                        let hp_resp = ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!("·  {}", home.homepage_url))
+                                                RichText::new(&home.homepage_url)
                                                     .font(prop(12.0))
                                                     .color(t.accent_fg),
                                             )
-                                            .selectable(true),
+                                            .sense(Sense::click()),
                                         );
+                                        if hp_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                hp_resp.rect.expand2(vec2(4.0, 1.5)),
+                                                CornerRadius::same(4),
+                                                t.accent_muted.linear_multiply(2.0),
+                                            );
+                                        }
+                                        if hp_resp.clone().on_hover_text(&home.homepage_url).clicked() {
+                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                home.homepage_url.clone(),
+                                            ));
+                                        }
                                     }
                                 });
 
@@ -2858,12 +3134,10 @@ impl App {
                             .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    let crumb = if let Some((fp, _, _, _)) = &self.code_file {
-                                        format!("{} / {fp}", home.default_branch)
-                                    } else if self.code_path.is_empty() {
-                                        format!("{} /", home.default_branch)
+                                    let crumb = if self.code_path.is_empty() {
+                                        format!("{cur_branch} /")
                                     } else {
-                                        format!("{} / {}", home.default_branch, self.code_path)
+                                        format!("{cur_branch} / {}", self.code_path)
                                     };
                                     ui.add(
                                         egui::Label::new(
@@ -2878,15 +3152,7 @@ impl App {
                                         icons::dots(&ui.painter_at(r), r.center(), 4.5, t.fg_muted);
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if let Some((_, Some(txt), false, _)) = &self.code_file {
-                                            if compact_button(ui, "复制源码", t, false).clicked() {
-                                                ui.ctx().copy_text(txt.clone());
-                                                self.status = "已复制源码到剪贴板".to_string();
-                                            }
-                                            if compact_button(ui, "返回目录", t, false).clicked() {
-                                                want_back_dir = true;
-                                            }
-                                        } else if !self.code_path.is_empty() {
+                                        if !self.code_path.is_empty() {
                                             if compact_button(ui, "根目录", t, false).clicked() {
                                                 want_back_root = true;
                                             }
@@ -2906,26 +3172,7 @@ impl App {
                                 );
                                 ui.add_space(6.0);
 
-                                if let Some((fpath, text_opt, is_bin, sz)) = &self.code_file {
-                                    if *is_bin {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "二进制文件（{sz} 字节），暂不支持文本预览"
-                                            ))
-                                            .font(prop(12.5))
-                                            .color(t.fg_muted),
-                                        );
-                                    } else if let Some(txt) = text_opt {
-                                        let ext = fpath.rsplit('.').next().unwrap_or("");
-                                        md::code_block(ui, txt, ext, t);
-                                    } else {
-                                        ui.label(
-                                            RichText::new("文件过大或无文本内容")
-                                                .font(prop(12.5))
-                                                .color(t.fg_muted),
-                                        );
-                                    }
-                                } else if self.code_entries.is_empty() {
+                                if self.code_entries.is_empty() {
                                     ui.label(
                                         RichText::new("（空目录）")
                                             .font(prop(12.5))
@@ -2933,11 +3180,30 @@ impl App {
                                     );
                                 } else {
                                     for ent in &self.code_entries {
+                                        let next_path = if self.code_path.is_empty() {
+                                            ent.name.clone()
+                                        } else {
+                                            format!("{}/{}", self.code_path, ent.name)
+                                        };
+                                        let is_file_sel = !ent.is_dir
+                                            && self.detail_view == DetailView::File
+                                            && self.selected_file_path.as_deref() == Some(next_path.as_str());
                                         let (rect, resp) = ui.allocate_exact_size(
                                             vec2(ui.available_width(), 28.0),
                                             Sense::click(),
                                         );
-                                        if resp.hovered() {
+                                        if is_file_sel {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(4),
+                                                t.accent_muted,
+                                            );
+                                            ui.painter().rect_filled(
+                                                Rect::from_min_size(rect.min, vec2(2.5, rect.height())),
+                                                CornerRadius::same(1),
+                                                t.accent_emphasis,
+                                            );
+                                        } else if resp.hovered() {
                                             ui.painter().rect_filled(
                                                 rect,
                                                 CornerRadius::same(4),
@@ -2954,9 +3220,14 @@ impl App {
                                             };
                                             icons::folder(&p, icon_center, 7.0, dir_col);
                                         } else {
-                                            icons::file(&p, icon_center, 7.0, t.fg_muted);
+                                            icons::file(
+                                                &p,
+                                                icon_center,
+                                                7.0,
+                                                if is_file_sel { t.accent_fg } else { t.fg_muted },
+                                            );
                                         }
-                                        let col = if resp.hovered() && ent.is_dir {
+                                        let col = if is_file_sel || (resp.hovered() && ent.is_dir) {
                                             t.accent_fg
                                         } else {
                                             t.fg_default
@@ -2983,11 +3254,6 @@ impl App {
                                             );
                                         }
                                         if resp.clicked() {
-                                            let next_path = if self.code_path.is_empty() {
-                                                ent.name.clone()
-                                            } else {
-                                                format!("{}/{}", self.code_path, ent.name)
-                                            };
                                             want_obj = Some(next_path);
                                         }
                                     }
@@ -3020,7 +3286,7 @@ impl App {
                                         repo_base: Some((
                                             &repo.owner,
                                             &repo.name,
-                                            &home.default_branch,
+                                            &cur_branch,
                                         )),
                                         images: Some(&mut self.images),
                                         dark: t.mode == Mode::Dark,
@@ -3045,14 +3311,27 @@ impl App {
         if want_refresh_home {
             self.request_repo_home();
         }
+        if want_toggle_branch_menu {
+            self.branch_menu_open = !self.branch_menu_open;
+            if self.branch_menu_open && self.branches.is_empty() && !self.branches_loading {
+                self.request_branches();
+            }
+        }
+        if want_open_releases {
+            self.detail_view = DetailView::Releases;
+            self.state
+                .layout
+                .current_root_mut()
+                .ensure_panel_focused(crate::dock::PanelKind::Detail);
+            if self.releases.is_empty() && !self.releases_loading {
+                self.request_releases();
+            }
+        }
         if want_back_root {
             self.code_path.clear();
-            self.code_file = None;
             self.code_entries = home.entries;
         } else if want_back_dir {
-            if self.code_file.is_some() {
-                self.code_file = None;
-            } else if let Some(pos) = self.code_path.rfind('/') {
+            if let Some(pos) = self.code_path.rfind('/') {
                 let parent = self.code_path[..pos].to_string();
                 self.request_repo_object(parent);
             } else {
@@ -3793,11 +4072,316 @@ impl App {
     }
 
     fn detail_panel(&mut self, ui: &mut Ui, t: &Theme) {
-        if self.selected_item.is_none() {
-            empty_state(ui, t, "未选中条目", "在列表中点击一条 Issue 或 PR 查看详情与 Diff");
-            return;
+        match self.detail_view {
+            DetailView::File => {
+                self.detail_file_view(ui, t);
+            }
+            DetailView::Releases => {
+                self.detail_releases_view(ui, t);
+            }
+            DetailView::Item => {
+                if self.selected_item.is_none() {
+                    empty_state(
+                        ui,
+                        t,
+                        "未选中条目",
+                        "在列表中点击文件、Release、Issue 或 PR 查看详情",
+                    );
+                    return;
+                }
+                self.detail_panel_body(ui, t);
+            }
         }
-        self.detail_panel_body(ui, t);
+    }
+
+    fn detail_file_view(&mut self, ui: &mut Ui, t: &Theme) {
+        let Some((fpath, text_opt, is_bin, sz)) = self.code_file.clone() else {
+            empty_state(ui, t, "未选中文件", "在列表里点击一个文件查看源码");
+            return;
+        };
+        let repo_info = self
+            .selected_repo
+            .and_then(|i| self.repos.get(i))
+            .map(|r| (r.owner.clone(), r.name.clone(), r.name_with_owner.clone()));
+        let branch = if self.active_branch.is_empty() {
+            self.repo_home
+                .as_ref()
+                .map(|h| h.default_branch.clone())
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            self.active_branch.clone()
+        };
+
+        let mut want_close_file = false;
+        let is_md = fpath.to_ascii_lowercase().ends_with(".md");
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if icon_button(ui, icons::close, false, false, "关闭文件预览", t).clicked() {
+                        want_close_file = true;
+                    }
+                    ui.add_space(4.0);
+                    let header = match &repo_info {
+                        Some((_, _, full)) => format!("{full} · {branch} / {fpath}"),
+                        None => format!("{branch} / {fpath}"),
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(header).font(mono(12.5)).color(t.fg_default),
+                        )
+                        .selectable(true)
+                        .wrap(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let sz_s = if sz >= 1024 {
+                            format!("{:.1} KB", sz as f32 / 1024.0)
+                        } else {
+                            format!("{sz} B")
+                        };
+                        ui.label(RichText::new(sz_s).font(mono(11.5)).color(t.fg_subtle));
+                        if let (Some(txt), false) = (&text_opt, is_bin) {
+                            if compact_button(ui, "复制源码", t, false).clicked() {
+                                ui.ctx().copy_text(txt.clone());
+                                self.status = "已复制源码到剪贴板".to_string();
+                            }
+                            if is_md {
+                                if chip_button(ui, "渲染预览", self.file_preview_md, t).clicked() {
+                                    self.file_preview_md = !self.file_preview_md;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+
+        let y = ui.cursor().top();
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            y,
+            Stroke::new(1.0, t.border_default),
+        );
+
+        ScrollArea::vertical()
+            .id_salt("detail_file_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        if is_bin {
+                            ui.label(
+                                RichText::new(format!(
+                                    "二进制文件（{sz} 字节），暂不支持文本预览"
+                                ))
+                                .font(prop(13.0))
+                                .color(t.fg_muted),
+                            );
+                        } else if let Some(txt) = &text_opt {
+                            if is_md && self.file_preview_md {
+                                let mut md_ctx = md::MdContext {
+                                    repo_base: repo_info
+                                        .as_ref()
+                                        .map(|(o, n, _)| (o.as_str(), n.as_str(), branch.as_str())),
+                                    images: Some(&mut self.images),
+                                    dark: t.mode == Mode::Dark,
+                                    hard_breaks: false,
+                                };
+                                md::render_with(ui, txt, t, &mut md_ctx);
+                            } else {
+                                let ext = fpath.rsplit('.').next().unwrap_or("");
+                                md::code_block(ui, txt, ext, t);
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new("文件过大或无文本内容")
+                                    .font(prop(13.0))
+                                    .color(t.fg_muted),
+                            );
+                        }
+                    });
+            });
+
+        if want_close_file {
+            self.selected_file_path = None;
+            self.code_file = None;
+            self.detail_view = DetailView::Item;
+        }
+    }
+
+    fn detail_releases_view(&mut self, ui: &mut Ui, t: &Theme) {
+        let repo_info = self
+            .selected_repo
+            .and_then(|i| self.repos.get(i))
+            .map(|r| (r.owner.clone(), r.name.clone(), r.name_with_owner.clone()));
+        let branch = if self.active_branch.is_empty() {
+            self.repo_home
+                .as_ref()
+                .map(|h| h.default_branch.clone())
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            self.active_branch.clone()
+        };
+
+        let mut want_close = false;
+        let mut want_refresh = false;
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if icon_button(ui, icons::close, false, false, "关闭 Releases", t).clicked() {
+                        want_close = true;
+                    }
+                    ui.add_space(4.0);
+                    let title = match &repo_info {
+                        Some((_, _, full)) => format!("{full} · Releases"),
+                        None => "Releases".to_string(),
+                    };
+                    ui.label(RichText::new(title).font(bold(14.0)).color(t.fg_default));
+                    if self.releases_loading {
+                        ui.add_space(6.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(20.0, 16.0), Sense::hover());
+                        icons::dots(&ui.painter_at(r), r.center(), 4.5, t.fg_muted);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "刷新", t, false).clicked() {
+                            want_refresh = true;
+                        }
+                    });
+                });
+            });
+
+        let y = ui.cursor().top();
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            y,
+            Stroke::new(1.0, t.border_default),
+        );
+
+        let releases = self.releases.clone();
+        let err = self.releases_error.clone();
+        let loading = self.releases_loading;
+
+        ScrollArea::vertical()
+            .id_salt("detail_releases_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        if let Some(e) = &err {
+                            ui.label(RichText::new(e).font(prop(13.0)).color(t.danger));
+                            return;
+                        }
+                        if releases.is_empty() {
+                            let msg = if loading {
+                                "正在拉取 Releases…"
+                            } else {
+                                "（暂无发布版本）"
+                            };
+                            ui.label(RichText::new(msg).font(prop(13.0)).color(t.fg_muted));
+                            return;
+                        }
+                        for rel in &releases {
+                            Frame::new()
+                                .fill(t.bg_muted)
+                                .stroke(Stroke::new(1.0, t.border_default))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&rel.name)
+                                                    .font(bold(15.0))
+                                                    .color(t.fg_default),
+                                            )
+                                            .selectable(true),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!("  {}", rel.tag))
+                                                .font(mono(12.0))
+                                                .color(t.open),
+                                        );
+                                        if rel.is_prerelease {
+                                            ui.label(
+                                                RichText::new("  [预发布]")
+                                                    .font(prop(11.5))
+                                                    .color(t.attention),
+                                            );
+                                        }
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if !rel.html_url.is_empty()
+                                                && compact_button(ui, "网页查看", t, false).clicked()
+                                            {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                    rel.html_url.clone(),
+                                                ));
+                                            }
+                                            if !rel.published_at.is_empty() {
+                                                ui.label(
+                                                    RichText::new(rel_time(&rel.published_at))
+                                                        .font(prop(11.5))
+                                                        .color(t.fg_subtle),
+                                                );
+                                            }
+                                        });
+                                    });
+                                    if !rel.body.trim().is_empty() {
+                                        ui.add_space(8.0);
+                                        let mut md_ctx = md::MdContext {
+                                            repo_base: repo_info
+                                                .as_ref()
+                                                .map(|(o, n, _)| (o.as_str(), n.as_str(), branch.as_str())),
+                                            images: Some(&mut self.images),
+                                            dark: t.mode == Mode::Dark,
+                                            hard_breaks: false,
+                                        };
+                                        md::render_with(ui, &rel.body, t, &mut md_ctx);
+                                    }
+                                    if !rel.assets.is_empty() {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(format!("附件 ({})", rel.assets.len()))
+                                                .font(bold(12.0))
+                                                .color(t.fg_muted),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for a in &rel.assets {
+                                                let sz_s = if a.size >= 1024 * 1024 {
+                                                    format!("{:.1} MB", a.size as f32 / (1024.0 * 1024.0))
+                                                } else if a.size >= 1024 {
+                                                    format!("{:.1} KB", a.size as f32 / 1024.0)
+                                                } else {
+                                                    format!("{} B", a.size)
+                                                };
+                                                let lbl = format!("{} ({sz_s})", a.name);
+                                                if compact_button(ui, &lbl, t, false)
+                                                    .on_hover_text(&a.download_url)
+                                                    .clicked()
+                                                {
+                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                        a.download_url.clone(),
+                                                    ));
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+                    });
+            });
+
+        if want_close {
+            self.detail_view = DetailView::Item;
+        }
+        if want_refresh {
+            self.request_releases();
+        }
     }
 
     fn detail_panel_body(&mut self, ui: &mut Ui, t: &Theme) {
@@ -3962,8 +4546,11 @@ impl App {
                 crate::diff::draw(ui, &mut self.diff, t);
             }
         } else {
+            let composer_h = if self.comment_collapsed { 44.0 } else { 166.0 };
+            let scroll_max_h = (ui.available_height() - composer_h).max(120.0);
             ScrollArea::vertical()
                 .id_salt("detail_scroll")
+                .max_height(scroll_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     Frame::new()
@@ -4326,36 +4913,67 @@ impl App {
                                     });
                                 ui.add_space(8.0);
                             }
+                        });
+                });
 
-                            // 底部评论编辑器
-                            ui.add_space(4.0);
-                            let item_num = d.number;
-                            Frame::new()
-                                .fill(t.bg_muted)
-                                .stroke(Stroke::new(1.0, t.border_default))
-                                .corner_radius(6)
-                                .inner_margin(Margin::same(12))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new("发表评论")
-                                                .font(bold(13.0))
-                                                .color(t.fg_default),
-                                        );
-                                        ui.add_space(8.0);
-                                        if chip_button(ui, "编辑", !self.comment_preview, t)
-                                            .clicked()
-                                        {
-                                            self.comment_preview = false;
-                                        }
-                                        if chip_button(ui, "预览", self.comment_preview, t)
-                                            .clicked()
-                                        {
-                                            self.comment_preview = true;
-                                        }
-                                    });
-                                    ui.add_space(8.0);
-                                    if self.comment_preview {
+            // 固定在详情底部的评论区（不随正文滚走）
+            if let Some(item_num) = self.detail.as_ref().map(|d| d.number) {
+                let y = ui.cursor().top();
+                ui.painter().hline(
+                    ui.available_rect_before_wrap().x_range(),
+                    y,
+                    Stroke::new(1.0, t.border_default),
+                );
+                Frame::new()
+                    .fill(t.bg_muted)
+                    .inner_margin(Margin::symmetric(16, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("发表评论")
+                                    .font(bold(13.0))
+                                    .color(t.fg_default),
+                            );
+                            ui.add_space(6.0);
+                            if !self.comment_collapsed {
+                                if chip_button(ui, "编辑", !self.comment_preview, t).clicked() {
+                                    self.comment_preview = false;
+                                }
+                                if chip_button(ui, "预览", self.comment_preview, t).clicked() {
+                                    self.comment_preview = true;
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let tog_lbl = if self.comment_collapsed {
+                                    "展开评论框"
+                                } else {
+                                    "收起"
+                                };
+                                if compact_button(ui, tog_lbl, t, false).clicked() {
+                                    self.comment_collapsed = !self.comment_collapsed;
+                                }
+                                if !self.comment_collapsed {
+                                    let can_send = !self.comment_draft.trim().is_empty()
+                                        && !self.comment_submitting;
+                                    let btn_txt = if self.comment_submitting {
+                                        "发送中…"
+                                    } else {
+                                        "发送评论"
+                                    };
+                                    if primer_button(ui, btn_txt, t, can_send).clicked() && can_send
+                                    {
+                                        want_send_comment = Some(item_num);
+                                    }
+                                }
+                            });
+                        });
+                        if !self.comment_collapsed {
+                            ui.add_space(6.0);
+                            if self.comment_preview {
+                                ScrollArea::vertical()
+                                    .id_salt("comment_preview_scroll")
+                                    .max_height(82.0)
+                                    .show(ui, |ui| {
                                         if self.comment_draft.trim().is_empty() {
                                             ui.label(
                                                 RichText::new("（暂无内容）")
@@ -4365,48 +4983,31 @@ impl App {
                                         } else {
                                             md::render(ui, &self.comment_draft, t);
                                         }
-                                    } else {
-                                        let resp = ui.add(
-                                            TextEdit::multiline(&mut self.comment_draft)
-                                                .desired_rows(4)
-                                                .desired_width(f32::INFINITY)
-                                                .hint_text("写下评论（支持 Markdown，Ctrl+Enter 发送）"),
-                                        );
-                                        if resp.has_focus()
-                                            && ui.input(|i| {
-                                                i.modifiers.command
-                                                    && i.key_pressed(egui::Key::Enter)
-                                            })
-                                        {
-                                            want_send_comment = Some(item_num);
-                                        }
-                                    }
-                                    if let Some(err) = &self.comment_error {
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new(err)
-                                                .font(prop(12.0))
-                                                .color(t.danger),
-                                        );
-                                    }
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        let can_send = !self.comment_draft.trim().is_empty()
-                                            && !self.comment_submitting;
-                                        let btn_txt = if self.comment_submitting {
-                                            "发送中…"
-                                        } else {
-                                            "发送评论"
-                                        };
-                                        if primer_button(ui, btn_txt, t, can_send).clicked()
-                                            && can_send
-                                        {
-                                            want_send_comment = Some(item_num);
-                                        }
                                     });
-                                });
-                        });
-                });
+                            } else {
+                                let resp = ui.add(
+                                    TextEdit::multiline(&mut self.comment_draft)
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("写下评论（支持 Markdown，Ctrl+Enter 发送）"),
+                                );
+                                if resp.has_focus()
+                                    && ui.input(|i| {
+                                        i.modifiers.command && i.key_pressed(egui::Key::Enter)
+                                    })
+                                {
+                                    want_send_comment = Some(item_num);
+                                }
+                            }
+                            if let Some(err) = &self.comment_error {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(err).font(prop(12.0)).color(t.danger),
+                                );
+                            }
+                        }
+                    });
+            }
         }
 
         if want_close {
@@ -4678,6 +5279,117 @@ impl App {
             self.status = format!("已新增工作区「{name}」");
         } else if want_cancel {
             self.workspace_save_open = false;
+        }
+    }
+
+    fn branch_menu(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.branch_menu_open {
+            return;
+        }
+        let anchor = self
+            .branch_btn_rect
+            .map(|r| pos2(r.left(), r.bottom() + 4.0))
+            .unwrap_or_else(|| pos2(300.0, 120.0));
+        let cur = if self.active_branch.is_empty() {
+            self.repo_home
+                .as_ref()
+                .map(|h| h.default_branch.clone())
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            self.active_branch.clone()
+        };
+        let list = if self.branches.is_empty() {
+            vec![cur.clone()]
+        } else {
+            self.branches.clone()
+        };
+
+        let mut close_menu = false;
+        let mut pick_branch: Option<String> = None;
+
+        let area_resp = egui::Area::new(egui::Id::unique("branch_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(anchor)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(t.bg_overlay)
+                    .stroke(Stroke::new(1.0, t.border_default))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(210.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("切换分支")
+                                    .font(bold(12.0))
+                                    .color(t.fg_default),
+                            );
+                            if self.branches_loading {
+                                ui.add_space(6.0);
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
+                                icons::dots(&ui.painter_at(r), r.center(), 4.0, t.fg_muted);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ScrollArea::vertical()
+                            .id_salt("branch_menu_scroll")
+                            .max_height(240.0)
+                            .show(ui, |ui| {
+                                for b in &list {
+                                    let is_cur = b == &cur;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 26.0),
+                                        Sense::click(),
+                                    );
+                                    if is_cur {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(5),
+                                            t.accent_muted,
+                                        );
+                                    } else if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(5),
+                                            t.btn_bg_hover,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        pos2(rect.left() + 8.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        b,
+                                        mono(12.0),
+                                        if is_cur { t.accent_fg } else { t.fg_default },
+                                    );
+                                    if resp.clicked() {
+                                        pick_branch = Some(b.clone());
+                                        close_menu = true;
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        if area_resp.response.clicked_elsewhere()
+            && !self
+                .branch_btn_rect
+                .map(|r| {
+                    ctx.pointer_latest_pos()
+                        .map(|p| r.contains(p))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        {
+            close_menu = true;
+        }
+        if close_menu {
+            self.branch_menu_open = false;
+        }
+        if let Some(b) = pick_branch {
+            if b != cur {
+                self.request_branch_root(b);
+            }
         }
     }
 
@@ -5234,6 +5946,7 @@ impl App {
                                                 {
                                                     self.state.translate.target_lang =
                                                         code.to_string();
+                                                    self.trans_gen = self.trans_gen.wrapping_add(1);
                                                     self.trans_mem.clear();
                                                     self.trans_pending.clear();
                                                     changed = true;
@@ -5721,6 +6434,8 @@ impl eframe::App for App {
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.workspace_menu_open {
                 self.workspace_menu_open = false;
+            } else if self.branch_menu_open {
+                self.branch_menu_open = false;
             } else if self.workspace_save_open {
                 self.workspace_save_open = false;
             } else if self.profile_menu_open {
@@ -5816,6 +6531,7 @@ impl eframe::App for App {
         self.translate_modal(ui.ctx(), &t);
         self.workspace_save_modal(ui.ctx(), &t);
         self.workspace_menu(ui.ctx(), &t);
+        self.branch_menu(ui.ctx(), &t);
         self.profile_menu(ui.ctx(), &t);
     }
 }

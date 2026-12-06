@@ -364,9 +364,42 @@ impl DockNode {
         if self.leaf_is_single_with(target_leaf_id, moving) {
             return;
         }
+        // 先定位目标格里的锚点面板，避免 remove_panel 折叠叶节点导致 leaf_id 偏移从而丢失面板
+        let anchor = self.leaf_anchor(target_leaf_id, moving);
         let _ = self.remove_panel(moving);
+        let inserted = match anchor {
+            Some(a) => self.insert_at_anchor(moving, a, zone),
+            None => false,
+        };
+        if !inserted {
+            self.insert_into_best_leaf(moving);
+        }
+    }
+
+    fn leaf_anchor(&self, target_id: usize, moving: PanelKind) -> Option<PanelKind> {
         let mut cursor = 0usize;
-        let _ = self.insert_at_leaf_id(moving, target_leaf_id, zone, &mut cursor);
+        fn walk(
+            node: &DockNode,
+            target: usize,
+            moving: PanelKind,
+            cur: &mut usize,
+        ) -> Option<Option<PanelKind>> {
+            match node {
+                DockNode::Leaf { tabs, .. } => {
+                    let id = *cur;
+                    *cur += 1;
+                    if id == target {
+                        Some(tabs.iter().copied().find(|&k| k != moving))
+                    } else {
+                        None
+                    }
+                }
+                DockNode::Split { first, second, .. } => {
+                    walk(first, target, moving, cur).or_else(|| walk(second, target, moving, cur))
+                }
+            }
+        }
+        walk(self, target_id, moving, &mut cursor).flatten()
     }
 
     fn leaf_is_single_with(&self, target_id: usize, kind: PanelKind) -> bool {
@@ -390,18 +423,10 @@ impl DockNode {
         walk(self, target_id, kind, &mut cursor).unwrap_or(false)
     }
 
-    fn insert_at_leaf_id(
-        &mut self,
-        moving: PanelKind,
-        target_leaf_id: usize,
-        zone: DropZone,
-        cursor: &mut usize,
-    ) -> bool {
+    fn insert_at_anchor(&mut self, moving: PanelKind, anchor: PanelKind, zone: DropZone) -> bool {
         match self {
             DockNode::Leaf { tabs, active } => {
-                let id = *cursor;
-                *cursor += 1;
-                if id != target_leaf_id {
+                if !tabs.contains(&anchor) {
                     return false;
                 }
                 match zone {
@@ -444,8 +469,8 @@ impl DockNode {
                 true
             }
             DockNode::Split { first, second, .. } => {
-                first.insert_at_leaf_id(moving, target_leaf_id, zone, cursor)
-                    || second.insert_at_leaf_id(moving, target_leaf_id, zone, cursor)
+                first.insert_at_anchor(moving, anchor, zone)
+                    || second.insert_at_anchor(moving, anchor, zone)
             }
         }
     }
@@ -829,5 +854,24 @@ fn preview_rect(rect: Rect, zone: DropZone) -> Rect {
         DropZone::Right => Rect::from_min_max(pos2(rect.center().x, rect.min.y), rect.max).shrink(3.0),
         DropZone::Top => Rect::from_min_max(rect.min, pos2(rect.max.x, rect.center().y)).shrink(3.0),
         DropZone::Bottom => Rect::from_min_max(pos2(rect.min.x, rect.center().y), rect.max).shrink(3.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docking_earlier_leaf_onto_later_leaf_never_loses_panel() {
+        for zone in [DropZone::Top, DropZone::Bottom, DropZone::Center] {
+            let mut root = builtin_workspaces().remove(0).root;
+            assert_eq!(root.count_panels(), 3);
+            // leaf 0 = Repos, leaf 1 = Items, leaf 2 = Detail
+            root.dock_panel(PanelKind::Repos, 2, zone);
+            assert_eq!(root.count_panels(), 3);
+            assert!(root.contains(PanelKind::Repos));
+            assert!(root.contains(PanelKind::Items));
+            assert!(root.contains(PanelKind::Detail));
+        }
     }
 }

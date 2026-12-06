@@ -116,12 +116,12 @@ impl Translator {
         if !has_translatable_letters(&masked) {
             return Ok(trimmed.to_string());
         }
-        // 超长文本按行切分，避免 GET URL 过长或单段超时
-        let raw_tr = if masked.chars().count() > 2200 {
+        // 超长文本按行切分，避免单段过长或超时
+        let raw_tr = if masked.chars().count() > 1200 {
             let mut out = Vec::new();
             let mut chunk = String::new();
             for line in masked.lines() {
-                if chunk.chars().count() + line.chars().count() > 1800 && !chunk.is_empty() {
+                if chunk.chars().count() + line.chars().count() > 1000 && !chunk.is_empty() {
                     out.push(self.translate_chunk(cfg, &chunk)?);
                     chunk.clear();
                 }
@@ -150,14 +150,15 @@ impl Translator {
     fn google(&self, text: &str, target_lang: &str) -> Result<String, String> {
         let encoded = url_encode(text);
         let url = format!(
-            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t&q={encoded}",
+            "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t",
             url_encode(target_lang)
         );
         let resp = self
             .agent
-            .get(&url)
+            .post(&url)
             .set("User-Agent", "Mozilla/5.0")
-            .call()
+            .set("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
+            .send_string(&format!("q={encoded}"))
             .map_err(|e| format!("Google 翻译请求失败：{e}"))?;
         let v: Value = resp
             .into_json()

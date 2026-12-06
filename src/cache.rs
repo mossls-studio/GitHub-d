@@ -365,6 +365,11 @@ impl Store {
     }
 
     pub fn clear_translations(&self) {
+        if let Ok(guard) = self.reader.lock() {
+            if let Some(conn) = guard.as_ref() {
+                let _ = conn.execute("DELETE FROM translations", []);
+            }
+        }
         if let Some(tx) = &self.writer {
             let _ = tx.send(WriteOp::ClearTranslations);
         }

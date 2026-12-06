@@ -258,6 +258,24 @@ pub struct OrgItem {
     pub repos: Vec<PinnedRepo>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub size: u64,
+    pub download_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReleaseItem {
+    pub tag: String,
+    pub name: String,
+    pub body: String,
+    pub published_at: String,
+    pub is_prerelease: bool,
+    pub html_url: String,
+    pub assets: Vec<ReleaseAsset>,
+}
+
 /// ISO8601（`2026-12-05T18:14:00Z`）→ Unix 秒
 fn parse_iso(s: &str) -> Option<i64> {
     if s.len() < 19 {

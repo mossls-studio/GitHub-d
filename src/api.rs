@@ -187,6 +187,24 @@ query($owner: String!, $name: String!, $expr: String!) {
   }
 }"#;
 
+const Q_REPO_BRANCH_ROOT: &str = r#"
+query($owner: String!, $name: String!, $treeExpr: String!, $mdExpr: String!, $lowerExpr: String!, $plainExpr: String!) {
+  repository(owner: $owner, name: $name) {
+    tree: object(expression: $treeExpr) {
+      ... on Tree {
+        entries {
+          name
+          type
+          object { ... on Blob { byteSize } }
+        }
+      }
+    }
+    readmeMd: object(expression: $mdExpr) { ... on Blob { text } }
+    readmeLower: object(expression: $lowerExpr) { ... on Blob { text } }
+    readmePlain: object(expression: $plainExpr) { ... on Blob { text } }
+  }
+}"#;
+
 const Q_VIEWER_PROFILE: &str = r#"
 query {
   viewer {
@@ -1604,5 +1622,101 @@ impl Client {
             }))
             .map_err(|e| Self::rest_err("保存个人资料", e))?;
         Ok(())
+    }
+
+    /// 仓库分支列表（GET /repos/{owner}/{name}/branches?per_page=50）
+    pub fn repo_branches(&self, owner: &str, name: &str) -> Result<Vec<String>, String> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/branches?per_page=50");
+        let v = self.rest_get_json(&url)?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        Ok(arr
+            .into_iter()
+            .filter_map(|b| {
+                let s = gs(&b, &["name"]);
+                if s.is_empty() { None } else { Some(s) }
+            })
+            .collect())
+    }
+
+    /// 切换分支后拉取该分支根目录文件树与 README
+    pub fn repo_branch_root(
+        &self,
+        owner: &str,
+        name: &str,
+        branch: &str,
+    ) -> Result<(Vec<TreeEntry>, Option<String>, String), String> {
+        let data = self.post(
+            Q_REPO_BRANCH_ROOT,
+            json!({
+                "owner": owner,
+                "name": name,
+                "treeExpr": format!("{branch}:"),
+                "mdExpr": format!("{branch}:README.md"),
+                "lowerExpr": format!("{branch}:readme.md"),
+                "plainExpr": format!("{branch}:README"),
+            }),
+        )?;
+        let Some(repo) = get(&data, &["repository"]).filter(|x| !x.is_null()) else {
+            return Err(format!("仓库 {owner}/{name} 分支 {branch} 读取失败"));
+        };
+        let entries = Self::parse_tree_entries(get(repo, &["tree"]));
+        let (readme, readme_name) = if let Some(t) = get(repo, &["readmeMd", "text"]).and_then(|x| x.as_str()) {
+            (Some(t.to_string()), "README.md".to_string())
+        } else if let Some(t) = get(repo, &["readmeLower", "text"]).and_then(|x| x.as_str()) {
+            (Some(t.to_string()), "readme.md".to_string())
+        } else if let Some(t) = get(repo, &["readmePlain", "text"]).and_then(|x| x.as_str()) {
+            (Some(t.to_string()), "README".to_string())
+        } else {
+            (None, String::new())
+        };
+        Ok((entries, readme, readme_name))
+    }
+
+    /// 仓库 Releases 列表（GET /repos/{owner}/{name}/releases?per_page=10）
+    pub fn repo_releases(&self, owner: &str, name: &str) -> Result<Vec<ReleaseItem>, String> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/releases?per_page=10");
+        let v = self.rest_get_json(&url)?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        Ok(arr
+            .into_iter()
+            .filter_map(|r| {
+                let tag = gs(&r, &["tag_name"]);
+                if tag.is_empty() {
+                    return None;
+                }
+                let name = {
+                    let n = gs(&r, &["name"]);
+                    if n.is_empty() { tag.clone() } else { n }
+                };
+                let assets = get(&r, &["assets"])
+                    .and_then(|x| x.as_array())
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|a| {
+                                let aname = gs(a, &["name"]);
+                                let dl = gs(a, &["browser_download_url"]);
+                                if aname.is_empty() || dl.is_empty() {
+                                    return None;
+                                }
+                                Some(ReleaseAsset {
+                                    name: aname,
+                                    size: gu(a, &["size"]),
+                                    download_url: dl,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some(ReleaseItem {
+                    tag,
+                    name,
+                    body: gs(&r, &["body"]),
+                    published_at: gs(&r, &["published_at"]),
+                    is_prerelease: get(&r, &["prerelease"]).and_then(|x| x.as_bool()).unwrap_or(false),
+                    html_url: gs(&r, &["html_url"]),
+                    assets,
+                })
+            })
+            .collect())
     }
 }

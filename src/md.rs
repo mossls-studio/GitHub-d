@@ -573,6 +573,7 @@ fn handle_link_interaction(
     if let Some(hit) = links.iter().find(|l| {
         idx >= egui::text::CharIndex(l.char_start) && idx < egui::text::CharIndex(l.char_end)
     }) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
         let p_start = galley.pos_from_cursor(egui::text::CCursor::new(hit.char_start));
         let p_end = galley.pos_from_cursor(egui::text::CCursor::new(hit.char_end));
         let hi_rect = if (p_start.min.y - p_end.min.y).abs() < 2.0 {

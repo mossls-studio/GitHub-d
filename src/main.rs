@@ -79,10 +79,10 @@ fn setup_fonts(ctx: &egui::Context) {
     }
     timing::mark("字体：Roboto Bold + Roboto Mono 已读");
 
-    // 中文兜底：常规/等宽优先 Noto Sans SC（回退微软雅黑/等线），粗体优先微软雅黑粗体保证笔画重量
+    // 中文兜底：常规/等宽优先静态微软雅黑（清晰 400 字重），避免可变字体 NotoSansSC-VF 默认 100 极细发虚
     if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
         r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
         r"C:\Windows\Fonts\Deng.ttf",
     ]) {
         fonts.font_data.insert("cjk".to_owned(), f);
