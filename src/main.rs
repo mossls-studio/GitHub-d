@@ -12,6 +12,7 @@ mod cache;
 mod diff;
 mod dock;
 mod icons;
+mod img;
 mod md;
 mod model;
 mod shot;
@@ -262,6 +263,38 @@ fn selftest() {
         ),
         Err(e) => {
             eprintln!("项目首页接口失败：{e}");
+            std::process::exit(1);
+        }
+    }
+
+    let t = Instant::now();
+    match c.viewer_profile() {
+        Ok(p) => println!(
+            "个人主页接口正常：pinned={} top={} 贡献={} 耗时={} ms",
+            p.pinned.len(),
+            p.top_repos.len(),
+            p.contributions.total,
+            t.elapsed().as_millis()
+        ),
+        Err(e) => {
+            eprintln!("个人主页接口失败：{e}");
+            std::process::exit(1);
+        }
+    }
+
+    let t = Instant::now();
+    match c.viewer_orgs(&viewer.login) {
+        Ok(orgs) => {
+            let names: Vec<&str> = orgs.iter().map(|o| o.login.as_str()).collect();
+            println!(
+                "组织接口正常：count={} orgs={:?} 耗时={} ms",
+                orgs.len(),
+                names,
+                t.elapsed().as_millis()
+            );
+        }
+        Err(e) => {
+            eprintln!("组织接口失败：{e}");
             std::process::exit(1);
         }
     }

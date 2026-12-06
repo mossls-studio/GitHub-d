@@ -51,14 +51,14 @@ impl Default for TranslateConfig {
     }
 }
 
-/// FNV-1a 64-bit 稳定缓存键
+/// FNV-1a 64-bit 稳定缓存键（v2：含 HTML/Markdown 标记保护）
 pub fn cache_key(target_lang: &str, text: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in text.as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("{target_lang}:{h:016x}:{}", text.len())
+    format!("v2:{target_lang}:{h:016x}:{}", text.len())
 }
 
 fn is_cjk(c: char) -> bool {
@@ -112,11 +112,15 @@ impl Translator {
         if trimmed.is_empty() {
             return Ok(String::new());
         }
+        let (masked, tokens) = protect_markup(trimmed);
+        if !has_translatable_letters(&masked) {
+            return Ok(trimmed.to_string());
+        }
         // 超长文本按行切分，避免 GET URL 过长或单段超时
-        if trimmed.chars().count() > 2200 {
+        let raw_tr = if masked.chars().count() > 2200 {
             let mut out = Vec::new();
             let mut chunk = String::new();
-            for line in trimmed.lines() {
+            for line in masked.lines() {
                 if chunk.chars().count() + line.chars().count() > 1800 && !chunk.is_empty() {
                     out.push(self.translate_chunk(cfg, &chunk)?);
                     chunk.clear();
@@ -129,9 +133,11 @@ impl Translator {
             if !chunk.is_empty() {
                 out.push(self.translate_chunk(cfg, &chunk)?);
             }
-            return Ok(out.join("\n"));
-        }
-        self.translate_chunk(cfg, trimmed)
+            out.join("\n")
+        } else {
+            self.translate_chunk(cfg, &masked)?
+        };
+        Ok(restore_markup(&raw_tr, &tokens))
     }
 
     fn translate_chunk(&self, cfg: &TranslateConfig, text: &str) -> Result<String, String> {
@@ -269,4 +275,218 @@ fn url_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// 保护围栏代码块、HTML 注释、HTML 标签、行内代码、Markdown 链接 URL 目标，避免翻译器破坏标签与链接。
+pub fn protect_markup(text: &str) -> (String, Vec<String>) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+
+    let push_tok = |tok: &str, out: &mut String, tokens: &mut Vec<String>| {
+        let idx = tokens.len();
+        tokens.push(tok.to_string());
+        out.push_str(&format!("@@{idx}@@"));
+    };
+
+    while i < len {
+        // 1. 围栏代码块 ```...```
+        if text[i..].starts_with("```") {
+            let start = i;
+            if let Some(rel_end) = text[i + 3..].find("```") {
+                let end = i + 3 + rel_end + 3;
+                push_tok(&text[start..end], &mut out, &mut tokens);
+                i = end;
+                continue;
+            }
+        }
+
+        // 2. HTML 注释 <!-- ... -->
+        if text[i..].starts_with("<!--") {
+            let start = i;
+            if let Some(rel_end) = text[i + 4..].find("-->") {
+                let end = i + 4 + rel_end + 3;
+                push_tok(&text[start..end], &mut out, &mut tokens);
+                i = end;
+                continue;
+            }
+        }
+
+        // 3. HTML 标签 <tag ...> / </tag>
+        if bytes[i] == b'<' && i + 1 < len {
+            let next = bytes[i + 1];
+            if next.is_ascii_alphabetic() || next == b'/' || next == b'!' {
+                if let Some(end_rel) = find_html_tag_end(&text[i..]) {
+                    let end = i + end_rel;
+                    push_tok(&text[i..end], &mut out, &mut tokens);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 4. 行内代码 `...`
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = text[i + 1..].find('`') {
+                let candidate = &text[i + 1..i + 1 + rel_end];
+                if !candidate.contains('\n') {
+                    let end = i + 1 + rel_end + 1;
+                    push_tok(&text[i..end], &mut out, &mut tokens);
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 5. Markdown 图片 ![alt](url) 与链接目标 ](url)
+        if text[i..].starts_with("![") {
+            if let Some(end_rel) = find_md_link_end(&text[i + 1..]) {
+                let end = i + 1 + end_rel;
+                push_tok(&text[i..end], &mut out, &mut tokens);
+                i = end;
+                continue;
+            }
+        }
+        if text[i..].starts_with("](") {
+            if let Some(end_rel) = find_paren_end(&text[i + 2..]) {
+                let end = i + 2 + end_rel;
+                push_tok(&text[i..end], &mut out, &mut tokens);
+                i = end;
+                continue;
+            }
+        }
+
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    (out, tokens)
+}
+
+fn find_html_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate().skip(1) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx + 1);
+        } else if b == b'\n' && idx > 512 {
+            return None;
+        }
+    }
+    None
+}
+
+fn find_paren_end(s: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, ch) in s.char_indices() {
+        if ch == '\n' {
+            return None;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
+fn find_md_link_end(s: &str) -> Option<usize> {
+    let close_bracket = s.find("](")?;
+    if s[..close_bracket].contains('\n') {
+        return None;
+    }
+    let paren_end = find_paren_end(&s[close_bracket + 2..])?;
+    Some(close_bracket + 2 + paren_end)
+}
+
+fn has_translatable_letters(masked: &str) -> bool {
+    let bytes = masked.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if masked[i..].starts_with("@@") {
+            if let Some(rel) = masked[i + 2..].find("@@") {
+                if masked[i + 2..i + 2 + rel].chars().all(|c| c.is_ascii_digit()) {
+                    i = i + 2 + rel + 2;
+                    continue;
+                }
+            }
+        }
+        let ch = masked[i..].chars().next().unwrap();
+        if ch.is_alphabetic() {
+            return true;
+        }
+        i += ch.len_utf8();
+    }
+    false
+}
+
+pub fn restore_markup(translated: &str, tokens: &[String]) -> String {
+    if tokens.is_empty() {
+        return translated.to_string();
+    }
+    let mut out = String::with_capacity(translated.len() + tokens.len() * 16);
+    let mut i = 0usize;
+    let len = translated.len();
+
+    while i < len {
+        if translated[i..].starts_with("@@") {
+            if let Some(rel) = translated[i + 2..].find("@@") {
+                let inner = translated[i + 2..i + 2 + rel].trim();
+                if !inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(idx) = inner.parse::<usize>() {
+                        if let Some(orig) = tokens.get(idx) {
+                            out.push_str(orig);
+                            i = i + 2 + rel + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = translated[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protect_and_restore_html_and_markdown() {
+        let src = r#"<p align="center"><img src="a.svg" alt="logo"><b>Hello world</b></p> and [click here](https://example.com) with `code_id`"#;
+        let (masked, tokens) = protect_markup(src);
+        assert!(!masked.contains("<p"));
+        assert!(!masked.contains("align"));
+        assert!(!masked.contains("<img"));
+        assert!(!masked.contains("https://example.com"));
+        assert!(!masked.contains("code_id"));
+        assert!(masked.contains("Hello world"));
+        assert!(masked.contains("[click here"));
+
+        let fake_tr = masked
+            .replace("Hello world", "你好世界")
+            .replace("click here", "点击这里")
+            .replace("@@0@@", "@@ 0 @@");
+        let restored = restore_markup(&fake_tr, &tokens);
+        assert_eq!(
+            restored,
+            r#"<p align="center"><img src="a.svg" alt="logo"><b>你好世界</b></p> and [点击这里](https://example.com) with `code_id`"#
+        );
+    }
 }

@@ -462,7 +462,7 @@ struct LeafTarget {
 }
 
 const TAB_BAR_H: f32 = 28.0;
-const SPLIT_GAP: f32 = 4.0;
+const SPLIT_GAP: f32 = 1.0;
 
 pub fn render_dock<F>(
     ui: &mut Ui,
@@ -648,7 +648,7 @@ fn render_node<F>(
 
             // 分隔条交互（可自由拖动调整比例）
             let sep_resp = ui.interact(
-                sep_rect.expand(2.0),
+                sep_rect.expand(3.0),
                 ui.scope_id().with(("dock_split", sid)),
                 Sense::drag(),
             );
@@ -710,7 +710,7 @@ fn render_node<F>(
                 Stroke::new(1.0, t.border_default),
             );
 
-            let mut x = tab_bar_rect.min.x + 4.0;
+            let mut x = tab_bar_rect.min.x;
             for (ti, &kind) in tabs.iter().enumerate() {
                 let is_act = ti == *active;
                 let title = kind.title();
@@ -719,8 +719,8 @@ fn render_node<F>(
                 let show_close = total_panels > 1;
                 let tab_w = tw + 18.0 + if show_close { 16.0 } else { 0.0 };
                 let tab_rect = Rect::from_min_size(
-                    pos2(x, tab_bar_rect.min.y + 3.0),
-                    vec2(tab_w.min((tab_bar_rect.right() - x - 4.0).max(40.0)), TAB_BAR_H - 3.0),
+                    pos2(x, tab_bar_rect.min.y),
+                    vec2(tab_w.min((tab_bar_rect.right() - x).max(40.0)), TAB_BAR_H),
                 );
                 let tab_resp = ui.interact(
                     tab_rect,
@@ -736,32 +736,19 @@ fn render_node<F>(
 
                 let tp = ui.painter_at(tab_rect);
                 if is_act {
-                    tp.rect_filled(
-                        tab_rect,
-                        CornerRadius {
-                            nw: 5,
-                            ne: 5,
-                            sw: 0,
-                            se: 0,
-                        },
-                        t.bg_default,
-                    );
+                    tp.rect_filled(tab_rect, CornerRadius::ZERO, t.bg_default);
                     tp.rect_filled(
                         Rect::from_min_size(tab_rect.min, vec2(tab_rect.width(), 2.0)),
                         0.0,
                         t.accent_emphasis,
                     );
-                } else if tab_resp.hovered() {
-                    tp.rect_filled(
-                        tab_rect,
-                        CornerRadius {
-                            nw: 5,
-                            ne: 5,
-                            sw: 0,
-                            se: 0,
-                        },
-                        t.bg_inset,
+                    tp.vline(
+                        tab_rect.right() - 0.5,
+                        tab_rect.y_range(),
+                        Stroke::new(1.0, t.border_default),
                     );
+                } else if tab_resp.hovered() {
+                    tp.rect_filled(tab_rect, CornerRadius::ZERO, t.bg_inset);
                 }
 
                 tp.text(
@@ -798,7 +785,7 @@ fn render_node<F>(
                     }
                 }
 
-                x += tab_rect.width() + 2.0;
+                x += tab_rect.width() + 1.0;
                 if x + 40.0 > tab_bar_rect.right() {
                     break;
                 }

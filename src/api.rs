@@ -204,8 +204,43 @@ query {
         ... on Repository {
           nameWithOwner
           description
+          isPrivate
           stargazerCount
           primaryLanguage { name color }
+        }
+      }
+    }
+    topRepos: repositories(first: 6, ownerAffiliations: OWNER, orderBy: {field: STARGAZERS, direction: DESC}) {
+      nodes {
+        nameWithOwner
+        description
+        isPrivate
+        stargazerCount
+        primaryLanguage { name color }
+      }
+    }
+    contributionsCollection {
+      contributionCalendar {
+        totalContributions
+        weeks {
+          contributionDays {
+            date
+            contributionCount
+            contributionLevel
+          }
+        }
+      }
+      commitContributionsByRepository(maxRepositories: 6) {
+        repository { nameWithOwner }
+        contributions { totalCount }
+      }
+      repositoryContributions(first: 6) {
+        nodes {
+          occurredAt
+          repository {
+            nameWithOwner
+            primaryLanguage { name color }
+          }
         }
       }
     }
@@ -242,26 +277,7 @@ query {
   }
 }"#;
 
-const Q_VIEWER_ORGS: &str = r#"
-query {
-  viewer {
-    organizations(first: 20) {
-      nodes {
-        login
-        name
-        description
-        repositories(first: 6, orderBy: {field: PUSHED_AT, direction: DESC}) {
-          nodes {
-            nameWithOwner
-            description
-            stargazerCount
-            primaryLanguage { name color }
-          }
-        }
-      }
-    }
-  }
-}"#;
+
 
 /// 从本机凭据管理器取 GitHub token（慢路径：起一个 git 进程，Git Credential Manager 要 700 ms+）
 pub fn token_from_git() -> Result<String, String> {
@@ -656,10 +672,10 @@ impl Client {
         Ok((viewer, repos))
     }
 
-    /// 下载用户头像（64px 缩略图）
+    /// 下载用户头像（256px，兼顾个人主页大图与顶栏缩略图）
     pub fn fetch_avatar(&self, url: &str) -> Result<Vec<u8>, String> {
         let sep = if url.contains('?') { '&' } else { '?' };
-        let sized = format!("{url}{sep}s=64");
+        let sized = format!("{url}{sep}s=256");
         let resp = self
             .agent
             .get(&sized)
@@ -1191,6 +1207,9 @@ impl Client {
         Some(PinnedRepo {
             name_with_owner,
             description: gs(n, &["description"]),
+            is_private: get(n, &["isPrivate"])
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
             stars: gu(n, &["stargazerCount"]) as u32,
             lang,
         })
@@ -1278,7 +1297,7 @@ impl Client {
         }
     }
 
-    /// 个人主页资料与置顶仓库
+    /// 个人主页资料、置顶/热门仓库与贡献热力图
     pub fn viewer_profile(&self) -> Result<UserProfile, String> {
         let data = self.post(Q_VIEWER_PROFILE, json!({}))?;
         let Some(v) = get(&data, &["viewer"]).filter(|x| !x.is_null()) else {
@@ -1288,6 +1307,93 @@ impl Client {
             .and_then(|x| x.as_array())
             .map(|arr| arr.iter().filter_map(Self::parse_pinned_repo).collect())
             .unwrap_or_default();
+        let top_repos = get(v, &["topRepos", "nodes"])
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(Self::parse_pinned_repo).collect())
+            .unwrap_or_default();
+
+        let cc = get(v, &["contributionsCollection"]);
+        let cal = cc.and_then(|c| c.get("contributionCalendar"));
+        let total = cal
+            .and_then(|c| c.get("totalContributions"))
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0) as u32;
+        let weeks = cal
+            .and_then(|c| c.get("weeks"))
+            .and_then(|x| x.as_array())
+            .map(|ws| {
+                ws.iter()
+                    .map(|w| {
+                        w.get("contributionDays")
+                            .and_then(|x| x.as_array())
+                            .map(|ds| {
+                                ds.iter()
+                                    .map(|d| {
+                                        let level = match gs(d, &["contributionLevel"]).as_str() {
+                                            "FIRST_QUARTILE" => 1,
+                                            "SECOND_QUARTILE" => 2,
+                                            "THIRD_QUARTILE" => 3,
+                                            "FOURTH_QUARTILE" => 4,
+                                            _ => 0,
+                                        };
+                                        ContribDay {
+                                            date: gs(d, &["date"]),
+                                            count: gu(d, &["contributionCount"]) as u32,
+                                            level,
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let commits_by_repo = cc
+            .and_then(|c| c.get("commitContributionsByRepository"))
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let name = gs(item, &["repository", "nameWithOwner"]);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        Some(ContribRepoActivity {
+                            name_with_owner: name,
+                            count: gu(item, &["contributions", "totalCount"]) as u32,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let created_repos = cc
+            .and_then(|c| c.get("repositoryContributions"))
+            .and_then(|x| x.get("nodes"))
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let repo = item.get("repository")?;
+                        let name = gs(repo, &["nameWithOwner"]);
+                        if name.is_empty() {
+                            return None;
+                        }
+                        let lang = get(repo, &["primaryLanguage"])
+                            .filter(|x| !x.is_null())
+                            .map(|l| (gs(l, &["name"]), gs(l, &["color"])));
+                        Some(CreatedRepoActivity {
+                            name_with_owner: name,
+                            occurred_at: gs(item, &["occurredAt"]),
+                            lang,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(UserProfile {
             login: gs(v, &["login"]),
             name: gs(v, &["name"]),
@@ -1299,6 +1405,13 @@ impl Client {
             following: gu(v, &["following", "totalCount"]) as u32,
             repo_count: gu(v, &["repositories", "totalCount"]) as u32,
             pinned,
+            top_repos,
+            contributions: ContributionSummary {
+                total,
+                weeks,
+                commits_by_repo,
+                created_repos,
+            },
         })
     }
 
@@ -1360,29 +1473,111 @@ impl Client {
             .collect())
     }
 
-    /// 所属组织列表
-    pub fn viewer_orgs(&self) -> Result<Vec<OrgItem>, String> {
-        let data = self.post(Q_VIEWER_ORGS, json!({}))?;
-        let nodes = get(&data, &["viewer", "organizations", "nodes"])
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
-        Ok(nodes
-            .iter()
-            .map(|n| {
-                let repos = get(n, &["repositories", "nodes"])
-                    .and_then(|x| x.as_array())
-                    .map(|arr| arr.iter().filter_map(Self::parse_pinned_repo).collect())
-                    .unwrap_or_default();
-                OrgItem {
-                    login: gs(n, &["login"]),
-                    name: gs(n, &["name"]),
-                    description: gs(n, &["description"]),
-                    repos,
+    fn rest_get_json(&self, url: &str) -> Result<Value, String> {
+        let resp = self
+            .agent
+            .get(url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+            .map_err(|e| Self::rest_err("请求接口", e))?;
+        resp.into_json()
+            .map_err(|e| format!("响应解析失败：{e}"))
+    }
+
+    /// 所属组织列表（优先走公开 `/users/{login}/orgs` 以兼容无 `read:org` scope 的 token，再尽力合并 `/user/orgs`）
+    pub fn viewer_orgs(&self, login: &str) -> Result<Vec<OrgItem>, String> {
+        let resolved_login = if login.trim().is_empty() {
+            let u = self.rest_get_json("https://api.github.com/user")?;
+            gs(&u, &["login"])
+        } else {
+            login.trim().to_string()
+        };
+        if resolved_login.is_empty() {
+            return Err("无法获取当前用户登录名".to_string());
+        }
+
+        let mut raw_orgs: Vec<Value> = Vec::new();
+        let pub_url = format!("https://api.github.com/users/{resolved_login}/orgs?per_page=30");
+        match self.rest_get_json(&pub_url) {
+            Ok(Value::Array(arr)) => raw_orgs.extend(arr),
+            Ok(_) => {}
+            Err(e) => {
+                // 如果公开列表报错，再尝试 /user/orgs
+                if let Ok(Value::Array(arr)) =
+                    self.rest_get_json("https://api.github.com/user/orgs?per_page=30")
+                {
+                    raw_orgs.extend(arr);
+                } else {
+                    return Err(e);
                 }
-            })
-            .filter(|o| !o.login.is_empty())
-            .collect())
+            }
+        }
+
+        // 尽力合并 /user/orgs（若 token 有 read:org 则可拿到私有成员关系；无权限时静默忽略）
+        if let Ok(Value::Array(arr)) =
+            self.rest_get_json("https://api.github.com/user/orgs?per_page=30")
+        {
+            for o in arr {
+                let lg = gs(&o, &["login"]);
+                if !lg.is_empty()
+                    && !raw_orgs
+                        .iter()
+                        .any(|x| gs(x, &["login"]).eq_ignore_ascii_case(&lg))
+                {
+                    raw_orgs.push(o);
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for o in raw_orgs.into_iter().take(10) {
+            let org_login = gs(&o, &["login"]);
+            if org_login.is_empty() {
+                continue;
+            }
+            let avatar_url = gs(&o, &["avatar_url"]);
+            let description = gs(&o, &["description"]);
+            let repos_url =
+                format!("https://api.github.com/orgs/{org_login}/repos?sort=pushed&per_page=6");
+            let repos = match self.rest_get_json(&repos_url) {
+                Ok(Value::Array(arr)) => arr
+                    .into_iter()
+                    .filter_map(|r| {
+                        let full = gs(&r, &["full_name"]);
+                        if full.is_empty() {
+                            return None;
+                        }
+                        let lang_name = gs(&r, &["language"]);
+                        let lang = if lang_name.is_empty() {
+                            None
+                        } else {
+                            Some((lang_name, "#8b949e".to_string()))
+                        };
+                        Some(PinnedRepo {
+                            name_with_owner: full,
+                            description: gs(&r, &["description"]),
+                            is_private: get(&r, &["private"])
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                            stars: gu(&r, &["stargazers_count"]) as u32,
+                            lang,
+                        })
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            out.push(OrgItem {
+                login: org_login.clone(),
+                name: org_login,
+                description,
+                avatar_url,
+                repos,
+            });
+        }
+        Ok(out)
     }
 
     /// 更新当前 GitHub 账号个人资料（PATCH /user）

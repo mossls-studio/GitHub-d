@@ -163,6 +163,7 @@ pub struct RepoHome {
 pub enum RepoObject {
     Dir(Vec<TreeEntry>),
     File {
+        #[allow(dead_code)]
         name: String,
         text: Option<String>,
         is_binary: bool,
@@ -174,8 +175,37 @@ pub enum RepoObject {
 pub struct PinnedRepo {
     pub name_with_owner: String,
     pub description: String,
+    pub is_private: bool,
     pub stars: u32,
     pub lang: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContribDay {
+    pub date: String,
+    pub count: u32,
+    pub level: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContribRepoActivity {
+    pub name_with_owner: String,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreatedRepoActivity {
+    pub name_with_owner: String,
+    pub occurred_at: String,
+    pub lang: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContributionSummary {
+    pub total: u32,
+    pub weeks: Vec<Vec<ContribDay>>,
+    pub commits_by_repo: Vec<ContribRepoActivity>,
+    pub created_repos: Vec<CreatedRepoActivity>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,6 +220,8 @@ pub struct UserProfile {
     pub following: u32,
     pub repo_count: u32,
     pub pinned: Vec<PinnedRepo>,
+    pub top_repos: Vec<PinnedRepo>,
+    pub contributions: ContributionSummary,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +254,7 @@ pub struct OrgItem {
     pub login: String,
     pub name: String,
     pub description: String,
+    pub avatar_url: String,
     pub repos: Vec<PinnedRepo>,
 }
 

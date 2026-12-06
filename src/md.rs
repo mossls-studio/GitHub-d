@@ -4,11 +4,37 @@
 //! 粗体、斜体、删除线、可点击链接与图片占位、裸链接、引用、列表（含任务列表）、
 //! 分割线、HTML 注释。GitHub 评论里单换行即换行，这里按行渲染，与之一致。
 
+use crate::img::{ImageStore, ImgRef};
 use crate::theme::{bold, mono, prop, Theme};
 use eframe::egui::{
-    self, pos2, text::LayoutJob, vec2, Align2, Color32, CornerRadius, Painter, Pos2, Rect,
+    self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, Painter, Pos2, Rect,
     Response, Sense, Stroke, StrokeKind, TextFormat, Ui,
 };
+
+pub struct MdContext<'a> {
+    pub repo_base: Option<(&'a str, &'a str, &'a str)>,
+    pub images: Option<&'a mut ImageStore>,
+    pub dark: bool,
+}
+
+impl Default for MdContext<'_> {
+    fn default() -> Self {
+        Self {
+            repo_base: None,
+            images: None,
+            dark: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ImgItem {
+    src: String,
+    alt: String,
+    href: Option<String>,
+    width: Option<f32>,
+    height: Option<f32>,
+}
 
 struct LinkSpan {
     char_start: usize,
@@ -17,22 +43,38 @@ struct LinkSpan {
 }
 
 pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
+    let mut ctx = MdContext::default();
+    render_with(ui, text, t, &mut ctx);
+}
+
+pub fn render_with(ui: &mut Ui, text: &str, t: &Theme, ctx: &mut MdContext<'_>) {
     if text.trim().is_empty() {
         ui.add_space(2.0);
         return;
     }
 
-    let lines: Vec<&str> = text.lines().collect();
+    let cleaned = strip_html_comments(text);
+    let lines: Vec<&str> = cleaned.lines().collect();
     let mut idx = 0usize;
     let mut in_code = false;
     let mut code_lang = String::new();
     let mut buf = String::new();
+    let mut center_depth = 0usize;
+    let mut pending_imgs: Vec<ImgItem> = Vec::new();
+
+    let flush_imgs = |ui: &mut Ui, imgs: &mut Vec<ImgItem>, centered: bool, t: &Theme, ctx: &mut MdContext<'_>| {
+        if !imgs.is_empty() {
+            render_image_row(ui, imgs, centered, t, ctx);
+            imgs.clear();
+        }
+    };
 
     while idx < lines.len() {
         let line = lines[idx];
-        let trimmed = line.trim_start();
+        let trimmed = line.trim();
 
         if trimmed.starts_with("```") {
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
             if in_code {
                 code_block(ui, &buf, &code_lang, t);
                 buf.clear();
@@ -52,21 +94,98 @@ pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
             continue;
         }
 
-        if trimmed.starts_with("<!--") {
-            idx += 1;
-            continue;
-        }
         if trimmed.is_empty() {
-            ui.add_space(8.0);
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
+            ui.add_space(6.0);
             idx += 1;
             continue;
         }
-        if trimmed.starts_with("---") || trimmed.starts_with("***") || trimmed.starts_with("___") {
+
+        // <details> 折叠块
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("<details") {
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
+            let (summary, body, next_idx) = collect_details_block(&lines, idx);
+            ui.collapsing(summary, |ui| {
+                render_with(ui, &body, t, ctx);
+            });
+            ui.add_space(4.0);
+            idx = next_idx;
+            continue;
+        }
+
+        // <picture> 块（可能被 <a href="..."> 包裹）
+        if low.contains("<picture") {
+            let (block, next_idx) = collect_until_tag(&lines, idx, "</picture>");
+            if let Some(item) = parse_picture_block(&block, ctx.dark) {
+                pending_imgs.push(item);
+                idx = next_idx;
+                continue;
+            }
+        }
+
+        // 对齐容器开闭：<p align="center"> / <div align="center"> / <center>
+        if is_center_open(&low) && is_pure_container_tag(trimmed) {
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
+            center_depth += 1;
+            idx += 1;
+            continue;
+        }
+        if is_container_close(&low) && is_pure_container_tag(trimmed) {
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
+            center_depth = center_depth.saturating_sub(1);
+            idx += 1;
+            continue;
+        }
+        if is_pure_container_tag(trimmed) {
+            idx += 1;
+            continue;
+        }
+
+        // <hr> / --- / *** / ___
+        if low == "<hr>" || low == "<hr/>" || low == "<hr />"
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("***")
+            || trimmed.starts_with("___")
+        {
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
             ui.add_space(4.0);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
             ui.painter()
                 .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border_muted));
             ui.add_space(6.0);
+            idx += 1;
+            continue;
+        }
+
+        // 纯图片/徽章行（支持 <img> / <a href><img></a> / ![alt](url) / [![alt](img)](link)）
+        if let Some(imgs) = try_parse_image_only_line(trimmed) {
+            pending_imgs.extend(imgs);
+            idx += 1;
+            continue;
+        } else {
+            flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
+        }
+
+        // HTML 标题 <h1..h6 ...>...</h1..h6>
+        if let Some((lvl, align_center, inner)) = parse_html_heading(trimmed) {
+            let size = match lvl {
+                1 => 20.0,
+                2 => 16.0,
+                _ => 14.0,
+            };
+            let md_inner = html_inline_to_md(&inner);
+            paragraph_ex(
+                ui,
+                &md_inner,
+                bold(size),
+                t,
+                0.0,
+                t.fg_default,
+                align_center || center_depth > 0,
+                ctx.repo_base,
+            );
+            ui.add_space(2.0);
             idx += 1;
             continue;
         }
@@ -92,16 +211,25 @@ pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
             continue;
         }
 
-        // 标题
+        // Markdown 标题
         let hashes = trimmed.chars().take_while(|c| *c == '#').count();
         if hashes > 0 && hashes <= 6 && trimmed.chars().nth(hashes) == Some(' ') {
-            let body = trimmed[hashes + 1..].trim();
+            let body = html_inline_to_md(trimmed[hashes + 1..].trim());
             let size = match hashes {
                 1 => 20.0,
                 2 => 16.0,
                 _ => 14.0,
             };
-            paragraph(ui, body, bold(size), t, 0.0, t.fg_default);
+            paragraph_ex(
+                ui,
+                &body,
+                bold(size),
+                t,
+                0.0,
+                t.fg_default,
+                center_depth > 0,
+                ctx.repo_base,
+            );
             ui.add_space(2.0);
             idx += 1;
             continue;
@@ -109,7 +237,7 @@ pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
 
         // 引用
         if let Some(rest) = trimmed.strip_prefix('>') {
-            let rest = rest.trim_start();
+            let rest = html_inline_to_md(rest.trim_start());
             let resp = egui::Frame::new()
                 .inner_margin(egui::Margin {
                     left: 14,
@@ -118,7 +246,7 @@ pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
                     bottom: 1,
                 })
                 .show(ui, |ui| {
-                    paragraph(ui, rest, prop(14.0), t, 0.0, t.fg_muted);
+                    paragraph_ex(ui, &rest, prop(14.0), t, 0.0, t.fg_muted, false, ctx.repo_base);
                 })
                 .response;
             let bar = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
@@ -144,20 +272,40 @@ pub fn render(ui: &mut Ui, text: &str, t: &Theme) {
         };
 
         if let Some(rest) = bullet {
-            list_item(ui, rest, "•", t);
+            let rest = html_inline_to_md(rest);
+            list_item(ui, &rest, "•", t);
             idx += 1;
             continue;
         }
         if let Some((num, rest)) = ordered {
-            list_item(ui, rest, &format!("{num}."), t);
+            let rest = html_inline_to_md(rest);
+            list_item(ui, &rest, &format!("{num}."), t);
             idx += 1;
             continue;
         }
 
-        paragraph(ui, trimmed, prop(14.0), t, 0.0, t.fg_default);
+        // 处理单行内嵌容器开闭（如 <p align="center">文本</p>）
+        let line_center = is_center_open(&low);
+        let converted = html_inline_to_md(trimmed);
+        for sub in converted.split('\n') {
+            let s = sub.trim();
+            if !s.is_empty() {
+                paragraph_ex(
+                    ui,
+                    s,
+                    prop(14.0),
+                    t,
+                    0.0,
+                    t.fg_default,
+                    line_center || center_depth > 0,
+                    ctx.repo_base,
+                );
+            }
+        }
         idx += 1;
     }
 
+    flush_imgs(ui, &mut pending_imgs, center_depth > 0, t, ctx);
     if in_code && !buf.is_empty() {
         code_block(ui, &buf, &code_lang, t);
     }
@@ -328,19 +476,46 @@ fn handle_link_interaction(
 }
 
 fn paragraph(ui: &mut Ui, text: &str, font: egui::FontId, t: &Theme, indent: f32, color: Color32) {
-    let (job, links) = inline_job(
+    paragraph_ex(ui, text, font, t, indent, color, false, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paragraph_ex(
+    ui: &mut Ui,
+    text: &str,
+    font: egui::FontId,
+    t: &Theme,
+    indent: f32,
+    color: Color32,
+    centered: bool,
+    repo_base: Option<(&str, &str, &str)>,
+) {
+    let (mut job, mut links) = inline_job(
         text,
         &font,
         t,
         (ui.available_width() - indent).max(40.0),
         color,
     );
+    if let Some(base) = repo_base {
+        for l in &mut links {
+            l.url = resolve_url(&l.url, Some(base), false);
+        }
+    }
+    if centered {
+        job.halign = Align::Center;
+    }
     let galley = if links.is_empty() {
         None
     } else {
         Some(ui.painter().layout_job(job.clone()))
     };
-    let resp = ui.add(egui::Label::new(job).selectable(true).wrap());
+    let resp = if centered {
+        ui.vertical_centered(|ui| ui.add(egui::Label::new(job).selectable(true).wrap()))
+            .inner
+    } else {
+        ui.add(egui::Label::new(job).selectable(true).wrap())
+    };
     if let Some(g) = galley {
         handle_link_interaction(ui, &resp, &g, resp.rect.min, &links);
     }
@@ -890,4 +1065,626 @@ pub fn draw_text(
     let (s, w) = fit_text(p, text, font, max_w);
     p.text(pos, Align2::LEFT_TOP, s, font.clone(), color);
     w
+}
+
+fn resolve_url(url: &str, repo_base: Option<(&str, &str, &str)>, is_img: bool) -> String {
+    let u = url.trim();
+    if u.is_empty()
+        || u.starts_with("http://")
+        || u.starts_with("https://")
+        || u.starts_with("mailto:")
+        || u.starts_with('#')
+    {
+        return u.to_string();
+    }
+    if let Some((owner, repo, branch)) = repo_base {
+        let clean = u.trim_start_matches("./").trim_start_matches('/');
+        if is_img {
+            return format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{clean}");
+        } else {
+            return format!("https://github.com/{owner}/{repo}/blob/{branch}/{clean}");
+        }
+    }
+    u.to_string()
+}
+
+fn strip_html_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    let mut in_code = false;
+    let mut in_comment = false;
+
+    for line in text.split_inclusive('\n') {
+        let tr = line.trim_start();
+        if !in_comment && tr.starts_with("```") {
+            in_code = !in_code;
+            out.push_str(line);
+            continue;
+        }
+        if in_code {
+            out.push_str(line);
+            continue;
+        }
+
+        let mut pos = 0usize;
+        let bytes = line.as_bytes();
+        while pos < bytes.len() {
+            if in_comment {
+                if let Some(rel) = line[pos..].find("-->") {
+                    pos += rel + 3;
+                    in_comment = false;
+                } else {
+                    pos = bytes.len();
+                }
+            } else if let Some(rel) = line[pos..].find("<!--") {
+                out.push_str(&line[pos..pos + rel]);
+                pos += rel + 4;
+                in_comment = true;
+            } else {
+                out.push_str(&line[pos..]);
+                pos = bytes.len();
+            }
+        }
+        i += line.len();
+    }
+    let _ = i;
+    out
+}
+
+fn is_center_open(low: &str) -> bool {
+    (low.starts_with("<p") || low.starts_with("<div")) && low.contains("align=\"center\"")
+        || (low.starts_with("<p") || low.starts_with("<div")) && low.contains("align='center'")
+        || low.starts_with("<center")
+}
+
+fn is_container_close(low: &str) -> bool {
+    low.starts_with("</p>") || low.starts_with("</div>") || low.starts_with("</center>")
+}
+
+fn is_pure_container_tag(trimmed: &str) -> bool {
+    if !trimmed.starts_with('<') || !trimmed.ends_with('>') {
+        return false;
+    }
+    if trimmed[1..].contains('<') {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("<p")
+        || low.starts_with("</p")
+        || low.starts_with("<div")
+        || low.starts_with("</div")
+        || low.starts_with("<center")
+        || low.starts_with("</center")
+        || low.starts_with("<a ")
+        || low == "</a>"
+}
+
+fn collect_until_tag(lines: &[&str], start: usize, close_tag: &str) -> (String, usize) {
+    let mut buf = String::new();
+    let mut j = start;
+    while j < lines.len() {
+        if !buf.is_empty() {
+            buf.push('\n');
+        }
+        buf.push_str(lines[j]);
+        if lines[j].to_ascii_lowercase().contains(close_tag) {
+            return (buf, j + 1);
+        }
+        j += 1;
+    }
+    (buf, lines.len())
+}
+
+fn collect_details_block(lines: &[&str], start: usize) -> (String, String, usize) {
+    let (raw, next_idx) = collect_until_tag(lines, start, "</details>");
+    let mut summary = "详细信息".to_string();
+    let mut body_lines = Vec::new();
+    for line in raw.lines() {
+        let low = line.trim().to_ascii_lowercase();
+        if low.starts_with("<details") || low.starts_with("</details") {
+            continue;
+        }
+        if let Some(s) = extract_tag_inner(line, "summary") {
+            let cleaned = html_inline_to_md(&s);
+            if !cleaned.trim().is_empty() {
+                summary = cleaned.trim().to_string();
+            }
+            continue;
+        }
+        body_lines.push(line);
+    }
+    (summary, body_lines.join("\n"), next_idx)
+}
+
+fn extract_tag_inner(s: &str, tag: &str) -> Option<String> {
+    let low = s.to_ascii_lowercase();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let st = low.find(&open)?;
+    let gt = s[st..].find('>')? + st + 1;
+    let en = low[gt..].find(&close)? + gt;
+    Some(s[gt..en].to_string())
+}
+
+fn parse_html_heading(trimmed: &str) -> Option<(u8, bool, String)> {
+    let low = trimmed.to_ascii_lowercase();
+    if !low.starts_with("<h") {
+        return None;
+    }
+    let lvl_ch = low.as_bytes().get(2).copied()?;
+    if !(b'1'..=b'6').contains(&lvl_ch) {
+        return None;
+    }
+    let lvl = lvl_ch - b'0';
+    let gt = trimmed.find('>')?;
+    let open_tag = &low[..gt];
+    let centered = open_tag.contains("align=\"center\"") || open_tag.contains("align='center'");
+    let close_pat = format!("</h{lvl}>");
+    let close_idx = low.rfind(&close_pat)?;
+    if close_idx <= gt {
+        return None;
+    }
+    Some((lvl, centered, trimmed[gt + 1..close_idx].to_string()))
+}
+
+fn parse_attr(tag: &str, attr: &str) -> Option<String> {
+    let low = tag.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = low[search_from..].find(attr) {
+        let pos = search_from + rel;
+        let prev_ok = pos == 0
+            || matches!(
+                low.as_bytes()[pos - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'<'
+            );
+        let after = pos + attr.len();
+        if prev_ok && after < tag.len() {
+            let rest = tag[after..].trim_start();
+            if let Some(val_part) = rest.strip_prefix('=') {
+                let val_part = val_part.trim_start();
+                if let Some(q) = val_part.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                    if let Some(end) = val_part[1..].find(q) {
+                        return Some(val_part[1..1 + end].to_string());
+                    }
+                } else {
+                    let end = val_part
+                        .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                        .unwrap_or(val_part.len());
+                    return Some(val_part[..end].to_string());
+                }
+            }
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn parse_px(tag: &str, attr: &str) -> Option<f32> {
+    let raw = parse_attr(tag, attr)?;
+    let num: String = raw
+        .trim()
+        .trim_end_matches("px")
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f32>().ok().filter(|v| *v > 0.0)
+}
+
+fn parse_picture_block(block: &str, dark: bool) -> Option<ImgItem> {
+    let mut dark_src = None;
+    let mut light_src = None;
+    let mut fallback_src = None;
+    let mut alt = String::new();
+    let mut width = None;
+    let mut height = None;
+    let mut href = None;
+
+    let mut i = 0usize;
+    while let Some(rel_lt) = block[i..].find('<') {
+        let lt = i + rel_lt;
+        let Some(rel_gt) = block[lt..].find('>') else {
+            break;
+        };
+        let tag = &block[lt..=lt + rel_gt];
+        let low = tag.to_ascii_lowercase();
+        if low.starts_with("<a ") {
+            if href.is_none() {
+                href = parse_attr(tag, "href");
+            }
+        } else if low.starts_with("<source") {
+            let media = parse_attr(tag, "media").unwrap_or_default().to_ascii_lowercase();
+            let srcset = parse_attr(tag, "srcset");
+            if let Some(ss) = srcset {
+                let first_url = ss.split(',').next().unwrap_or("").split_whitespace().next().unwrap_or("").to_string();
+                if !first_url.is_empty() {
+                    if media.contains("dark") {
+                        dark_src = Some(first_url);
+                    } else if media.contains("light") {
+                        light_src = Some(first_url);
+                    } else if fallback_src.is_none() {
+                        fallback_src = Some(first_url);
+                    }
+                }
+            }
+        } else if low.starts_with("<img") {
+            if let Some(s) = parse_attr(tag, "src") {
+                fallback_src = Some(s);
+            }
+            if let Some(a) = parse_attr(tag, "alt") {
+                alt = a;
+            }
+            width = parse_px(tag, "width");
+            height = parse_px(tag, "height");
+        }
+        i = lt + rel_gt + 1;
+    }
+
+    let chosen = if dark {
+        dark_src.or(fallback_src).or(light_src)
+    } else {
+        light_src.or(fallback_src).or(dark_src)
+    }?;
+
+    Some(ImgItem {
+        src: chosen,
+        alt,
+        href,
+        width,
+        height,
+    })
+}
+
+fn try_parse_image_only_line(line: &str) -> Option<Vec<ImgItem>> {
+    let mut out = Vec::new();
+    let mut rest = line.trim();
+    if rest.is_empty() {
+        return None;
+    }
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+
+        // 1. Markdown [![alt](img)](href)
+        if rest.starts_with("[![") {
+            let chars: Vec<char> = rest.chars().collect();
+            if let Some((alt_end, img_end)) = parse_link(&chars, 2) {
+                let after_img: String = chars[img_end + 1..].iter().collect();
+                if after_img.starts_with("](") {
+                    let sub_chars: Vec<char> = after_img.chars().collect();
+                    if let Some((_dummy, link_end)) = parse_link(&sub_chars, 0) {
+                        let alt: String = chars[3..alt_end].iter().collect();
+                        let src: String = chars[alt_end + 2..img_end].iter().collect();
+                        let href: String = sub_chars[2..link_end].iter().collect();
+                        out.push(ImgItem {
+                            src,
+                            alt,
+                            href: Some(href),
+                            width: None,
+                            height: None,
+                        });
+                        let consumed: String = sub_chars[..=link_end].iter().collect();
+                        let prefix_len = rest.len() - after_img.len() + consumed.len();
+                        rest = &rest[prefix_len..];
+                        continue;
+                    }
+                }
+            }
+            return None;
+        }
+
+        // 2. Markdown ![alt](img)
+        if rest.starts_with("![") {
+            let chars: Vec<char> = rest.chars().collect();
+            if let Some((alt_end, img_end)) = parse_link(&chars, 1) {
+                let alt: String = chars[2..alt_end].iter().collect();
+                let src: String = chars[alt_end + 2..img_end].iter().collect();
+                let consumed: String = chars[..=img_end].iter().collect();
+                out.push(ImgItem {
+                    src,
+                    alt,
+                    href: None,
+                    width: None,
+                    height: None,
+                });
+                rest = &rest[consumed.len()..];
+                continue;
+            }
+            return None;
+        }
+
+        // 3. HTML <a href="..."><img ...></a> 或 <img ...> 或 <br>
+        if rest.starts_with('<') {
+            let Some(gt) = rest.find('>') else {
+                return None;
+            };
+            let tag = &rest[..=gt];
+            let low = tag.to_ascii_lowercase();
+            if low.starts_with("<br") || low.starts_with("<p") || low.starts_with("</p") || low.starts_with("<div") || low.starts_with("</div") {
+                rest = &rest[gt + 1..];
+                continue;
+            }
+            if low.starts_with("<img") {
+                if let Some(src) = parse_attr(tag, "src") {
+                    out.push(ImgItem {
+                        src,
+                        alt: parse_attr(tag, "alt").unwrap_or_default(),
+                        href: None,
+                        width: parse_px(tag, "width"),
+                        height: parse_px(tag, "height"),
+                    });
+                    rest = &rest[gt + 1..];
+                    continue;
+                }
+                return None;
+            }
+            if low.starts_with("<a ") {
+                let href = parse_attr(tag, "href");
+                let after_a = rest[gt + 1..].trim_start();
+                if let Some(close_a) = after_a.to_ascii_lowercase().find("</a>") {
+                    let inner = after_a[..close_a].trim();
+                    if inner.to_ascii_lowercase().starts_with("<img") {
+                        if let Some(igt) = inner.find('>') {
+                            let img_tag = &inner[..=igt];
+                            if let Some(src) = parse_attr(img_tag, "src") {
+                                out.push(ImgItem {
+                                    src,
+                                    alt: parse_attr(img_tag, "alt").unwrap_or_default(),
+                                    href,
+                                    width: parse_px(img_tag, "width"),
+                                    height: parse_px(img_tag, "height"),
+                                });
+                                rest = &after_a[close_a + 4..];
+                                continue;
+                            }
+                        }
+                    }
+                }
+                return None;
+            }
+            return None;
+        }
+
+        return None;
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn render_image_row(
+    ui: &mut Ui,
+    items: &[ImgItem],
+    centered: bool,
+    t: &Theme,
+    ctx: &mut MdContext<'_>,
+) {
+    let mut draw = |ui: &mut Ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for item in items {
+                let full_src = resolve_url(&item.src, ctx.repo_base, true);
+                let full_href = item
+                    .href
+                    .as_deref()
+                    .map(|h| resolve_url(h, ctx.repo_base, false));
+                let state = ctx
+                    .images
+                    .as_mut()
+                    .map(|store| store.get_or_load(ui.ctx(), &full_src))
+                    .unwrap_or(ImgRef::Failed);
+
+                match state {
+                    ImgRef::Ready { tex, size } => {
+                        let [nw, nh] = size;
+                        let max_w = ui.available_width().min(680.0).max(40.0);
+                        let max_h = 360.0;
+                        let (mut w, mut h) = match (item.width, item.height) {
+                            (Some(w), Some(h)) => (w, h),
+                            (Some(w), None) => (w, nh * (w / nw.max(1.0))),
+                            (None, Some(h)) => (nw * (h / nh.max(1.0)), h),
+                            (None, None) => (nw, nh),
+                        };
+                        if w > max_w {
+                            let s = max_w / w.max(1.0);
+                            w *= s;
+                            h *= s;
+                        }
+                        if h > max_h {
+                            let s = max_h / h.max(1.0);
+                            w *= s;
+                            h *= s;
+                        }
+                        let disp = vec2(w.max(1.0), h.max(1.0));
+                        let (rect, resp) = ui.allocate_exact_size(
+                            disp,
+                            if full_href.is_some() {
+                                Sense::click()
+                            } else {
+                                Sense::hover()
+                            },
+                        );
+                        egui::Image::new((tex.id(), disp))
+                            .corner_radius(CornerRadius::same(3))
+                            .paint_at(ui, rect);
+                        if let Some(link) = &full_href {
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(link.clone()));
+                            }
+                            resp.on_hover_text(if item.alt.is_empty() {
+                                link.as_str()
+                            } else {
+                                item.alt.as_str()
+                            });
+                        } else if !item.alt.is_empty() {
+                            resp.on_hover_text(item.alt.as_str());
+                        }
+                    }
+                    ImgRef::Loading => {
+                        let label = if item.alt.trim().is_empty() {
+                            "[加载图片…]".to_string()
+                        } else {
+                            format!("[{}…]", item.alt.trim())
+                        };
+                        draw_img_pill(ui, &label, full_href.as_deref(), t);
+                    }
+                    ImgRef::Failed => {
+                        let label = if item.alt.trim().is_empty() {
+                            "[图片]".to_string()
+                        } else {
+                            format!("[{}]", item.alt.trim())
+                        };
+                        draw_img_pill(ui, &label, full_href.as_deref(), t);
+                    }
+                }
+            }
+        });
+    };
+
+    if centered {
+        ui.vertical_centered(draw);
+    } else {
+        draw(ui);
+    }
+    ui.add_space(4.0);
+}
+
+fn draw_img_pill(ui: &mut Ui, label: &str, href: Option<&str>, t: &Theme) {
+    let tw = md_pill_width(ui, label);
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(tw.min(240.0), 22.0),
+        if href.is_some() {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(4), t.bg_muted);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, t.border_muted),
+        StrokeKind::Inside,
+    );
+    let col = if href.is_some() {
+        t.accent_fg
+    } else {
+        t.fg_muted
+    };
+    draw_text(
+        &p,
+        pos2(rect.left() + 8.0, rect.top() + 4.0),
+        label,
+        &prop(11.5),
+        col,
+        rect.width() - 16.0,
+    );
+    if let Some(link) = href {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab(link.to_string()));
+        }
+    }
+}
+
+fn md_pill_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.to_string(), prop(11.5), Color32::WHITE)
+        .size()
+        .x
+        + 16.0
+}
+
+/// 把内联 HTML（<b>/<i>/<code>/<s>/<a href>/<br>）转为 markdown-lite，并剥离未知 HTML 标签
+fn html_inline_to_md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    let len = s.len();
+
+    while i < len {
+        if s.as_bytes()[i] == b'<' {
+            if let Some(rel_gt) = s[i..].find('>') {
+                let tag = &s[i..=i + rel_gt];
+                let low = tag.to_ascii_lowercase();
+                if low == "<b>" || low == "<strong>" || low == "</b>" || low == "</strong>" {
+                    out.push_str("**");
+                    i += rel_gt + 1;
+                    continue;
+                }
+                if low == "<i>" || low == "<em>" || low == "</i>" || low == "</em>" {
+                    out.push('*');
+                    i += rel_gt + 1;
+                    continue;
+                }
+                if low == "<code>" || low == "</code>" {
+                    out.push('`');
+                    i += rel_gt + 1;
+                    continue;
+                }
+                if low == "<s>" || low == "<del>" || low == "</s>" || low == "</del>" {
+                    out.push_str("~~");
+                    i += rel_gt + 1;
+                    continue;
+                }
+                if low.starts_with("<br") {
+                    out.push('\n');
+                    i += rel_gt + 1;
+                    continue;
+                }
+                if low.starts_with("<a ") {
+                    let href = parse_attr(tag, "href").unwrap_or_default();
+                    let after = &s[i + rel_gt + 1..];
+                    if let Some(close_rel) = after.to_ascii_lowercase().find("</a>") {
+                        let inner = html_inline_to_md(&after[..close_rel]);
+                        if !href.is_empty() && !inner.trim().is_empty() {
+                            out.push('[');
+                            out.push_str(inner.trim());
+                            out.push_str("](");
+                            out.push_str(&href);
+                            out.push(')');
+                        } else {
+                            out.push_str(&inner);
+                        }
+                        i = i + rel_gt + 1 + close_rel + 4;
+                        continue;
+                    }
+                }
+                // 其余未知 HTML 标签（如 <p ...>, </p>, <sup>, <sub>, <span>）直接剥离，保留正文
+                let next_b = tag.as_bytes().get(1).copied().unwrap_or(0);
+                if next_b.is_ascii_alphabetic() || next_b == b'/' {
+                    i += rel_gt + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    decode_html_entities(&out)
+}
+
+fn decode_html_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
 }

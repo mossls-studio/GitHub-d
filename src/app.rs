@@ -125,6 +125,7 @@ pub enum Msg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProfileTab {
     Overview,
+    Repos,
     Stars,
     Gists,
     Orgs,
@@ -183,6 +184,7 @@ pub struct App {
     translate_modal_open: bool,
     settings_tab: SettingsTab,
     translator: Arc<crate::translate::Translator>,
+    images: crate::img::ImageStore,
     trans_tx: Sender<(String, crate::translate::TranslateConfig, String)>,
     trans_mem: HashMap<String, String>,
     trans_pending: HashSet<String>,
@@ -400,6 +402,7 @@ impl App {
             translate_modal_open: false,
             settings_tab: SettingsTab::Profile,
             translator,
+            images: crate::img::ImageStore::new(),
             trans_tx,
             trans_mem: HashMap::new(),
             trans_pending: HashSet::new(),
@@ -1814,9 +1817,14 @@ impl App {
             return;
         };
         self.orgs_loading = true;
+        let login = if self.viewer.login.is_empty() {
+            self.login.clone()
+        } else {
+            self.viewer.login.clone()
+        };
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let res = client.viewer_orgs();
+            let res = client.viewer_orgs(&login);
             let _ = tx.send(Msg::OrgsData(res));
             ctx.request_repaint();
         });
@@ -3009,16 +3017,25 @@ impl App {
                                         Stroke::new(1.0, t.border_muted),
                                     );
                                     ui.add_space(10.0);
+                                    let mut md_ctx = md::MdContext {
+                                        repo_base: Some((
+                                            &repo.owner,
+                                            &repo.name,
+                                            &home.default_branch,
+                                        )),
+                                        images: Some(&mut self.images),
+                                        dark: t.mode == Mode::Dark,
+                                    };
                                     if let Some(tr) = &tr_readme {
-                                        md::render(ui, tr, t);
+                                        md::render_with(ui, tr, t, &mut md_ctx);
                                         if bilingual {
                                             ui.add_space(8.0);
                                             ui.collapsing("查看 README 原文", |ui| {
-                                                md::render(ui, readme, t);
+                                                md::render_with(ui, readme, t, &mut md_ctx);
                                             });
                                         }
                                     } else {
-                                        md::render(ui, readme, t);
+                                        md::render_with(ui, readme, t, &mut md_ctx);
                                     }
                                 });
                         }
@@ -3053,15 +3070,42 @@ impl App {
         let mut open_repo: Option<String> = None;
         let mut open_edit_settings = false;
 
+        let repo_count = self
+            .profile
+            .as_ref()
+            .map(|p| p.repo_count as usize)
+            .unwrap_or_else(|| {
+                self.repos
+                    .iter()
+                    .filter(|r| r.owner.eq_ignore_ascii_case(&self.viewer.login))
+                    .count()
+            });
+        let stars_label = if self.stars.is_empty() {
+            "Stars".to_string()
+        } else {
+            format!("Stars ({})", self.stars.len())
+        };
+        let orgs_label = if self.orgs.is_empty() {
+            "组织".to_string()
+        } else {
+            format!("组织 ({})", self.orgs.len())
+        };
+        let repos_label = if repo_count == 0 {
+            "存储库".to_string()
+        } else {
+            format!("存储库 ({repo_count})")
+        };
+
         Frame::new()
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (label, tb) in [
-                        ("主页", ProfileTab::Overview),
-                        ("Stars", ProfileTab::Stars),
+                        ("概述", ProfileTab::Overview),
+                        (repos_label.as_str(), ProfileTab::Repos),
+                        (stars_label.as_str(), ProfileTab::Stars),
                         ("Gists", ProfileTab::Gists),
-                        ("组织", ProfileTab::Orgs),
+                        (orgs_label.as_str(), ProfileTab::Orgs),
                     ] {
                         if chip_button(ui, label, self.profile_tab == tb, t).clicked() {
                             want_tab = Some(tb);
@@ -3101,7 +3145,7 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 Frame::new()
-                    .inner_margin(Margin::symmetric(16, 12))
+                    .inner_margin(Margin::symmetric(16, 14))
                     .show(ui, |ui| match self.profile_tab {
                         ProfileTab::Overview => {
                             let Some(p) = self.profile.clone() else {
@@ -3112,135 +3156,99 @@ impl App {
                                 );
                                 return;
                             };
-                            ui.horizontal(|ui| {
-                                let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
-                                if let Some(tex) = &self.avatar_tex {
-                                    egui::Image::new((tex.id(), vec2(56.0, 56.0)))
-                                        .corner_radius(CornerRadius::same(28))
-                                        .paint_at(ui, r);
-                                } else {
-                                    avatar(&ui.painter_at(r), r.center(), 28.0, &p.login, t);
-                                }
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    let title = if p.name.is_empty() {
-                                        p.login.clone()
-                                    } else {
-                                        format!("{} (@{})", p.name, p.login)
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(title).font(bold(16.0)).color(t.fg_default),
-                                        )
-                                        .selectable(true),
+                            let orgs = self.orgs.clone();
+                            let avail_w = ui.available_width();
+                            if avail_w >= 660.0 {
+                                let side_w = 228.0;
+                                let main_w = (avail_w - side_w - 20.0).max(300.0);
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(side_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(side_w);
+                                            draw_profile_sidebar(
+                                                ui,
+                                                &p,
+                                                &orgs,
+                                                self.avatar_tex.as_ref(),
+                                                &mut self.images,
+                                                164.0,
+                                                t,
+                                                &mut open_edit_settings,
+                                                &mut want_tab,
+                                            );
+                                        },
                                     );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "粉丝 {} · 关注 {} · 仓库 {}",
-                                            p.followers, p.following, p.repo_count
-                                        ))
-                                        .font(prop(12.0))
-                                        .color(t.fg_muted),
+                                    ui.add_space(20.0);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(main_w, 0.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            ui.set_width(main_w);
+                                            draw_profile_main(ui, &p, t, &mut open_repo);
+                                        },
                                     );
-                                    ui.add_space(4.0);
-                                    if compact_button(ui, "编辑个人资料", t, false).clicked() {
-                                        open_edit_settings = true;
-                                    }
                                 });
-                            });
-                            if !p.bio.is_empty() {
-                                ui.add_space(8.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&p.bio).font(prop(13.0)).color(t.fg_default),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
+                            } else {
+                                draw_profile_sidebar(
+                                    ui,
+                                    &p,
+                                    &orgs,
+                                    self.avatar_tex.as_ref(),
+                                    &mut self.images,
+                                    72.0,
+                                    t,
+                                    &mut open_edit_settings,
+                                    &mut want_tab,
                                 );
+                                ui.add_space(16.0);
+                                draw_profile_main(ui, &p, t, &mut open_repo);
                             }
-                            let mut metas = Vec::new();
-                            if !p.company.is_empty() {
-                                metas.push(format!("公司: {}", p.company));
-                            }
-                            if !p.location.is_empty() {
-                                metas.push(format!("地点: {}", p.location));
-                            }
-                            if !p.website_url.is_empty() {
-                                metas.push(format!("网站: {}", p.website_url));
-                            }
-                            if !metas.is_empty() {
-                                ui.add_space(4.0);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(metas.join("  ·  "))
-                                            .font(prop(12.0))
-                                            .color(t.fg_muted),
-                                    )
-                                    .selectable(true)
-                                    .wrap(),
-                                );
-                            }
-
-                            ui.add_space(14.0);
-                            ui.label(
-                                RichText::new("置顶仓库")
-                                    .font(bold(13.5))
-                                    .color(t.fg_default),
+                        }
+                        ProfileTab::Repos => {
+                            ui.add(
+                                TextEdit::singleline(&mut self.repo_filter)
+                                    .hint_text("筛选自己的存储库…")
+                                    .desired_width(240.0),
                             );
-                            ui.add_space(6.0);
-                            if p.pinned.is_empty() {
+                            ui.add_space(8.0);
+                            let q = self.repo_filter.trim().to_lowercase();
+                            let own_repos: Vec<Repo> = self
+                                .repos
+                                .iter()
+                                .filter(|r| {
+                                    r.owner.eq_ignore_ascii_case(&self.viewer.login)
+                                        && (q.is_empty()
+                                            || r.name_with_owner.to_lowercase().contains(&q)
+                                            || r.description.to_lowercase().contains(&q))
+                                })
+                                .cloned()
+                                .collect();
+                            if own_repos.is_empty() {
                                 ui.label(
-                                    RichText::new("（暂无置顶仓库）")
-                                        .font(prop(12.5))
+                                    RichText::new("暂无匹配的个人存储库")
+                                        .font(prop(13.0))
                                         .color(t.fg_muted),
                                 );
-                            } else {
-                                for pr in &p.pinned {
-                                    Frame::new()
-                                        .fill(t.bg_muted)
-                                        .stroke(Stroke::new(1.0, t.border_default))
-                                        .corner_radius(6)
-                                        .inner_margin(Margin::symmetric(12, 8))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(&pr.name_with_owner)
-                                                                .font(bold(13.0))
-                                                                .color(t.accent_fg),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    open_repo = Some(pr.name_with_owner.clone());
-                                                }
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        ui.label(
-                                                            RichText::new(format!("★ {}", pr.stars))
-                                                                .font(prop(12.0))
-                                                                .color(t.fg_muted),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                            if !pr.description.is_empty() {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&pr.description)
-                                                            .font(prop(12.0))
-                                                            .color(t.fg_muted),
-                                                    )
-                                                    .selectable(true)
-                                                    .wrap(),
-                                                );
-                                            }
-                                        });
-                                    ui.add_space(6.0);
-                                }
+                            }
+                            for r in &own_repos {
+                                let pr = PinnedRepo {
+                                    name_with_owner: r.name_with_owner.clone(),
+                                    description: r.description.clone(),
+                                    is_private: r.is_private,
+                                    stars: r.stars,
+                                    lang: r.lang.clone(),
+                                };
+                                draw_pinned_card(
+                                    ui,
+                                    &pr,
+                                    Some(&r.updated_at),
+                                    ui.available_width(),
+                                    t,
+                                    &mut open_repo,
+                                );
+                                ui.add_space(6.0);
                             }
                         }
                         ProfileTab::Stars => {
@@ -3265,49 +3273,21 @@ impl App {
                                 {
                                     continue;
                                 }
-                                Frame::new()
-                                    .fill(t.bg_muted)
-                                    .stroke(Stroke::new(1.0, t.border_muted))
-                                    .corner_radius(6)
-                                    .inner_margin(Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        RichText::new(&st.name_with_owner)
-                                                            .font(bold(13.0))
-                                                            .color(t.accent_fg),
-                                                    )
-                                                    .sense(Sense::click()),
-                                                )
-                                                .clicked()
-                                            {
-                                                open_repo = Some(st.name_with_owner.clone());
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(format!("★ {}", st.stars))
-                                                            .font(prop(12.0))
-                                                            .color(t.fg_muted),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        if !st.description.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&st.description)
-                                                        .font(prop(12.0))
-                                                        .color(t.fg_muted),
-                                                )
-                                                .selectable(true)
-                                                .wrap(),
-                                            );
-                                        }
-                                    });
+                                let pr = PinnedRepo {
+                                    name_with_owner: st.name_with_owner.clone(),
+                                    description: st.description.clone(),
+                                    is_private: false,
+                                    stars: st.stars,
+                                    lang: st.lang.clone(),
+                                };
+                                draw_pinned_card(
+                                    ui,
+                                    &pr,
+                                    Some(&st.updated_at),
+                                    ui.available_width(),
+                                    t,
+                                    &mut open_repo,
+                                );
                                 ui.add_space(6.0);
                             }
                         }
@@ -3338,15 +3318,27 @@ impl App {
                                         } else {
                                             format!("{} ({vis})", g.description)
                                         };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(title)
-                                                    .font(bold(13.0))
-                                                    .color(t.fg_default),
-                                            )
-                                            .selectable(true)
-                                            .wrap(),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(title)
+                                                        .font(bold(13.0))
+                                                        .color(t.fg_default),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(rel_time(&g.updated_at))
+                                                            .font(prop(11.5))
+                                                            .color(t.fg_subtle),
+                                                    );
+                                                },
+                                            );
+                                        });
                                         ui.add_space(4.0);
                                         for gf in &g.files {
                                             let is_sel = self
@@ -3354,7 +3346,8 @@ impl App {
                                                 .as_ref()
                                                 .map(|(id, fnm)| id == &g.id && fnm == &gf.name)
                                                 .unwrap_or(false);
-                                            if chip_button(ui, &gf.name, is_sel, t).clicked() {
+                                            let lbl = format!("{} ({} B)", gf.name, gf.size);
+                                            if chip_button(ui, &lbl, is_sel, t).clicked() {
                                                 if is_sel {
                                                     self.selected_gist_file = None;
                                                 } else {
@@ -3376,7 +3369,7 @@ impl App {
                         ProfileTab::Orgs => {
                             if self.orgs.is_empty() && !self.orgs_loading {
                                 ui.label(
-                                    RichText::new("暂无所属组织")
+                                    RichText::new("暂无公开所属组织（私有组织需 token 具备 read:org 权限）")
                                         .font(prop(13.0))
                                         .color(t.fg_muted),
                                 );
@@ -3386,53 +3379,80 @@ impl App {
                                     .fill(t.bg_muted)
                                     .stroke(Stroke::new(1.0, t.border_default))
                                     .corner_radius(6)
-                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        let title = if o.name.is_empty() {
-                                            o.login.clone()
-                                        } else {
-                                            format!("{} (@{})", o.name, o.login)
-                                        };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(title)
-                                                    .font(bold(13.5))
-                                                    .color(t.fg_default),
-                                            )
-                                            .selectable(true),
-                                        );
-                                        if !o.description.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&o.description)
-                                                        .font(prop(12.0))
-                                                        .color(t.fg_muted),
-                                                )
-                                                .selectable(true)
-                                                .wrap(),
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                vec2(36.0, 36.0),
+                                                Sense::hover(),
                                             );
-                                        }
-                                        for r in &o.repos {
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            RichText::new(&r.name_with_owner)
-                                                                .font(prop(12.5))
-                                                                .color(t.accent_fg),
-                                                        )
-                                                        .sense(Sense::click()),
-                                                    )
-                                                    .clicked()
+                                            if !o.avatar_url.is_empty() {
+                                                if let crate::img::ImgRef::Ready { tex, .. } =
+                                                    self.images.get_or_load(ui.ctx(), &o.avatar_url)
                                                 {
-                                                    open_repo = Some(r.name_with_owner.clone());
+                                                    egui::Image::new((tex.id(), vec2(36.0, 36.0)))
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .paint_at(ui, r);
+                                                } else {
+                                                    avatar(
+                                                        &ui.painter_at(r),
+                                                        r.center(),
+                                                        18.0,
+                                                        &o.login,
+                                                        t,
+                                                    );
                                                 }
-                                                ui.label(
-                                                    RichText::new(format!("★ {}", r.stars))
-                                                        .font(prop(11.5))
-                                                        .color(t.fg_muted),
+                                            } else {
+                                                avatar(
+                                                    &ui.painter_at(r),
+                                                    r.center(),
+                                                    18.0,
+                                                    &o.login,
+                                                    t,
                                                 );
+                                            }
+                                            ui.add_space(8.0);
+                                            ui.vertical(|ui| {
+                                                let title = if o.name.is_empty() || o.name == o.login
+                                                {
+                                                    o.login.clone()
+                                                } else {
+                                                    format!("{} (@{})", o.name, o.login)
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(title)
+                                                            .font(bold(13.5))
+                                                            .color(t.fg_default),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                                if !o.description.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&o.description)
+                                                                .font(prop(12.0))
+                                                                .color(t.fg_muted),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                }
                                             });
+                                        });
+                                        if !o.repos.is_empty() {
+                                            ui.add_space(8.0);
+                                            for r in &o.repos {
+                                                draw_pinned_card(
+                                                    ui,
+                                                    r,
+                                                    None,
+                                                    ui.available_width(),
+                                                    t,
+                                                    &mut open_repo,
+                                                );
+                                                ui.add_space(4.0);
+                                            }
                                         }
                                     });
                                 ui.add_space(8.0);
@@ -3443,17 +3463,26 @@ impl App {
 
         if let Some(tb) = want_tab {
             self.profile_tab = tb;
-            match tb {
-                ProfileTab::Overview if self.profile.is_none() => self.request_profile(),
-                ProfileTab::Stars if self.stars.is_empty() => self.request_stars(),
-                ProfileTab::Gists if self.gists.is_empty() => self.request_gists(),
-                ProfileTab::Orgs if self.orgs.is_empty() => self.request_orgs(),
-                _ => {}
+            if self.profile.is_none() && !self.profile_loading {
+                self.request_profile();
+            }
+            if self.orgs.is_empty() && !self.orgs_loading {
+                self.request_orgs();
+            }
+            if self.stars.is_empty() && !self.stars_loading {
+                self.request_stars();
+            }
+            if tb == ProfileTab::Gists && self.gists.is_empty() && !self.gists_loading {
+                self.request_gists();
             }
         }
         if want_refresh {
             match self.profile_tab {
-                ProfileTab::Overview => self.request_profile(),
+                ProfileTab::Overview => {
+                    self.request_profile();
+                    self.request_orgs();
+                }
+                ProfileTab::Repos => self.refresh_all(),
                 ProfileTab::Stars => self.request_stars(),
                 ProfileTab::Gists => self.request_gists(),
                 ProfileTab::Orgs => self.request_orgs(),
@@ -4205,6 +4234,20 @@ impl App {
                                 });
                             }
 
+                            let cur_repo = self.selected_repo.and_then(|i| self.repos.get(i)).cloned();
+                            let branch_ref = self
+                                .repo_home
+                                .as_ref()
+                                .map(|h| h.default_branch.clone())
+                                .unwrap_or_else(|| "main".to_string());
+                            let mut md_ctx = md::MdContext {
+                                repo_base: cur_repo
+                                    .as_ref()
+                                    .map(|r| (r.owner.as_str(), r.name.as_str(), branch_ref.as_str())),
+                                images: Some(&mut self.images),
+                                dark: t.mode == Mode::Dark,
+                            };
+
                             ui.add_space(12.0);
                             if d.body.trim().is_empty() {
                                 ui.label(
@@ -4213,15 +4256,15 @@ impl App {
                                         .color(t.fg_subtle),
                                 );
                             } else if let Some(tr) = &tr_body {
-                                md::render(ui, tr, t);
+                                md::render_with(ui, tr, t, &mut md_ctx);
                                 if bilingual {
                                     ui.add_space(8.0);
                                     ui.collapsing("查看原文", |ui| {
-                                        md::render(ui, &d.body, t);
+                                        md::render_with(ui, &d.body, t, &mut md_ctx);
                                     });
                                 }
                             } else {
-                                md::render(ui, &d.body, t);
+                                md::render_with(ui, &d.body, t, &mut md_ctx);
                             }
 
                             ui.add_space(16.0);
@@ -4271,15 +4314,15 @@ impl App {
                                         });
                                         ui.add_space(6.0);
                                         if let Some(tr) = c_tr {
-                                            md::render(ui, tr, t);
+                                            md::render_with(ui, tr, t, &mut md_ctx);
                                             if bilingual {
                                                 ui.add_space(4.0);
                                                 ui.collapsing("原文", |ui| {
-                                                    md::render(ui, &c.body, t);
+                                                    md::render_with(ui, &c.body, t, &mut md_ctx);
                                                 });
                                             }
                                         } else {
-                                            md::render(ui, &c.body, t);
+                                            md::render_with(ui, &c.body, t, &mut md_ctx);
                                         }
                                     });
                                 ui.add_space(8.0);
@@ -4661,7 +4704,6 @@ impl App {
 
         let mut close_menu = false;
         let mut want_profile_tab: Option<ProfileTab> = None;
-        let mut want_repo_view = false;
         let mut want_settings_tab: Option<SettingsTab> = None;
         let mut want_toggle_theme = false;
         let mut want_refresh = false;
@@ -4736,7 +4778,7 @@ impl App {
                                 close_menu = true;
                             }
                             if menu_item(ui, icons::repo, "存储库") {
-                                want_repo_view = true;
+                                want_profile_tab = Some(ProfileTab::Repos);
                                 close_menu = true;
                             }
                             if menu_item(ui, icons::star, "星星 (Stars)") {
@@ -4799,24 +4841,21 @@ impl App {
                 .current_root_mut()
                 .ensure_panel_focused(crate::dock::PanelKind::Profile);
             crate::state::save(&self.state);
+            if self.profile.is_none() && !self.profile_loading {
+                self.request_profile();
+            }
+            if self.orgs.is_empty() && !self.orgs_loading {
+                self.request_orgs();
+            }
+            if self.stars.is_empty() && !self.stars_loading {
+                self.request_stars();
+            }
             match tb {
-                ProfileTab::Overview if self.profile.is_none() => self.request_profile(),
-                ProfileTab::Stars if self.stars.is_empty() => self.request_stars(),
-                ProfileTab::Gists if self.gists.is_empty() => self.request_gists(),
-                ProfileTab::Orgs if self.orgs.is_empty() => self.request_orgs(),
+                ProfileTab::Gists if self.gists.is_empty() && !self.gists_loading => {
+                    self.request_gists()
+                }
                 _ => {}
             }
-        }
-        if want_repo_view {
-            self.state
-                .layout
-                .current_root_mut()
-                .ensure_panel_focused(crate::dock::PanelKind::Repos);
-            self.state
-                .layout
-                .current_root_mut()
-                .ensure_panel_focused(crate::dock::PanelKind::Items);
-            crate::state::save(&self.state);
         }
         if let Some(st) = want_settings_tab {
             self.settings_tab = st;
@@ -5653,6 +5692,7 @@ impl eframe::App for App {
             }
         }
         self.drain();
+        self.images.poll(&self.ctx);
         self.sync_window_state();
         self.maybe_shoot();
 
@@ -6295,4 +6335,630 @@ fn draw_item_row(
     }
 
     resp
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_profile_sidebar(
+    ui: &mut Ui,
+    p: &UserProfile,
+    orgs: &[OrgItem],
+    avatar_tex: Option<&egui::TextureHandle>,
+    images: &mut crate::img::ImageStore,
+    avatar_sz: f32,
+    t: &Theme,
+    open_edit_settings: &mut bool,
+    want_tab: &mut Option<ProfileTab>,
+) {
+    let (r, _) = ui.allocate_exact_size(vec2(avatar_sz, avatar_sz), Sense::hover());
+    if let Some(tex) = avatar_tex {
+        egui::Image::new((tex.id(), vec2(avatar_sz, avatar_sz)))
+            .corner_radius(CornerRadius::same((avatar_sz * 0.5) as u8))
+            .paint_at(ui, r);
+        ui.painter().circle_stroke(
+            r.center(),
+            avatar_sz * 0.5,
+            Stroke::new(1.5, t.border_default),
+        );
+    } else {
+        avatar(&ui.painter_at(r), r.center(), avatar_sz * 0.5, &p.login, t);
+    }
+
+    ui.add_space(10.0);
+    if !p.name.trim().is_empty() {
+        ui.add(
+            egui::Label::new(
+                RichText::new(&p.name).font(bold(18.0)).color(t.fg_default),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    }
+    ui.add(
+        egui::Label::new(
+            RichText::new(&p.login).font(prop(14.0)).color(t.fg_muted),
+        )
+        .selectable(true),
+    );
+    ui.add_space(10.0);
+    if ui
+        .add_sized(
+            [ui.available_width().min(228.0), 30.0],
+            egui::Button::new(RichText::new("编辑个人资料").font(prop(12.5)).color(t.fg_default))
+                .fill(t.btn_bg)
+                .stroke(Stroke::new(1.0, t.border_default))
+                .corner_radius(6),
+        )
+        .clicked()
+    {
+        *open_edit_settings = true;
+    }
+
+    if !p.bio.trim().is_empty() {
+        ui.add_space(10.0);
+        ui.add(
+            egui::Label::new(RichText::new(&p.bio).font(prop(13.0)).color(t.fg_default))
+                .selectable(true)
+                .wrap(),
+        );
+    }
+
+    ui.add_space(8.0);
+    ui.label(
+        RichText::new(format!("{} 粉丝 · {} 关注", p.followers, p.following))
+            .font(prop(12.0))
+            .color(t.fg_muted),
+    );
+
+    if !p.company.is_empty() {
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("公司：{}", p.company))
+                    .font(prop(12.0))
+                    .color(t.fg_muted),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    }
+    if !p.location.is_empty() {
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("地点：{}", p.location))
+                    .font(prop(12.0))
+                    .color(t.fg_muted),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    }
+    if !p.website_url.is_empty() {
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("网站：{}", p.website_url))
+                    .font(prop(12.0))
+                    .color(t.accent_fg),
+            )
+            .selectable(true)
+            .wrap(),
+        );
+    }
+
+    ui.add_space(14.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(
+        ui.available_rect_before_wrap().x_range(),
+        y,
+        Stroke::new(1.0, t.border_muted),
+    );
+    ui.add_space(10.0);
+
+    ui.label(RichText::new("组织").font(bold(13.5)).color(t.fg_default));
+    ui.add_space(6.0);
+    if orgs.is_empty() {
+        ui.label(
+            RichText::new("暂无公开组织")
+                .font(prop(12.0))
+                .color(t.fg_subtle),
+        );
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+            for o in orgs {
+                let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+                if !o.avatar_url.is_empty() {
+                    if let crate::img::ImgRef::Ready { tex, .. } =
+                        images.get_or_load(ui.ctx(), &o.avatar_url)
+                    {
+                        egui::Image::new((tex.id(), vec2(32.0, 32.0)))
+                            .corner_radius(CornerRadius::same(6))
+                            .paint_at(ui, rect);
+                    } else {
+                        avatar(&ui.painter_at(rect), rect.center(), 16.0, &o.login, t);
+                    }
+                } else {
+                    avatar(&ui.painter_at(rect), rect.center(), 16.0, &o.login, t);
+                }
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_stroke(
+                        rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.5, t.accent_emphasis),
+                        StrokeKind::Inside,
+                    );
+                }
+                let tip = if o.description.is_empty() {
+                    o.login.clone()
+                } else {
+                    format!("{}\n{}", o.login, o.description)
+                };
+                resp.clone().on_hover_text(tip);
+                if resp.clicked() {
+                    *want_tab = Some(ProfileTab::Orgs);
+                }
+            }
+        });
+    }
+}
+
+fn draw_profile_main(
+    ui: &mut Ui,
+    p: &UserProfile,
+    t: &Theme,
+    open_repo: &mut Option<String>,
+) {
+    // 1. 置顶 / 热门存储库
+    let (section_title, list) = if !p.pinned.is_empty() {
+        ("置顶存储库", &p.pinned)
+    } else {
+        ("热门存储库", &p.top_repos)
+    };
+    ui.label(
+        RichText::new(section_title)
+            .font(bold(14.0))
+            .color(t.fg_default),
+    );
+    ui.add_space(8.0);
+    if list.is_empty() {
+        ui.label(
+            RichText::new("（暂无公开存储库）")
+                .font(prop(12.5))
+                .color(t.fg_muted),
+        );
+    } else {
+        let avail = ui.available_width();
+        let two_cols = avail >= 520.0;
+        if two_cols {
+            let gap = 10.0;
+            let col_w = ((avail - gap) * 0.5).floor();
+            for pair in list.chunks(2) {
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(col_w);
+                            draw_pinned_card(ui, &pair[0], None, col_w, t, open_repo);
+                        },
+                    );
+                    ui.add_space(gap);
+                    if pair.len() > 1 {
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(col_w);
+                                draw_pinned_card(ui, &pair[1], None, col_w, t, open_repo);
+                            },
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        } else {
+            for r in list {
+                draw_pinned_card(ui, r, None, avail, t, open_repo);
+                ui.add_space(8.0);
+            }
+        }
+    }
+
+    ui.add_space(12.0);
+    // 2. 去年共贡献了 N 项热力图
+    draw_contrib_heatmap(ui, &p.contributions, t);
+
+    ui.add_space(16.0);
+    // 3. 贡献活动时间线
+    draw_contrib_activity(ui, &p.contributions, t, open_repo);
+}
+
+fn draw_pinned_card(
+    ui: &mut Ui,
+    r: &PinnedRepo,
+    updated_at: Option<&str>,
+    width: f32,
+    t: &Theme,
+    open_repo: &mut Option<String>,
+) {
+    Frame::new()
+        .fill(t.bg_default)
+        .stroke(Stroke::new(1.0, t.border_default))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width((width - 26.0).max(120.0));
+            ui.horizontal(|ui| {
+                let short_name = r
+                    .name_with_owner
+                    .split('/')
+                    .nth(1)
+                    .unwrap_or(&r.name_with_owner);
+                let resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(short_name)
+                            .font(bold(13.0))
+                            .color(t.accent_fg),
+                    )
+                    .sense(Sense::click()),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if resp.clicked() {
+                    *open_repo = Some(r.name_with_owner.clone());
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let vis = if r.is_private { "私有" } else { "公共" };
+                    let (vr, _) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::hover());
+                    let vp = ui.painter_at(vr);
+                    vp.rect_stroke(
+                        vr,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0, t.border_default),
+                        StrokeKind::Inside,
+                    );
+                    vp.text(
+                        vr.center(),
+                        Align2::CENTER_CENTER,
+                        vis,
+                        prop(10.5),
+                        t.fg_muted,
+                    );
+                });
+            });
+
+            if !r.description.trim().is_empty() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&r.description)
+                            .font(prop(12.0))
+                            .color(t.fg_muted),
+                    )
+                    .selectable(true)
+                    .wrap(),
+                );
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if let Some((lang_name, lang_col)) = &r.lang {
+                    draw_lang_dot(ui, lang_name, lang_col, t);
+                    ui.add_space(10.0);
+                }
+                if r.stars > 0 {
+                    ui.label(
+                        RichText::new(format!("★ {}", r.stars))
+                            .font(prop(11.5))
+                            .color(t.fg_muted),
+                    );
+                }
+                if let Some(upd) = updated_at {
+                    let rt = rel_time(upd);
+                    if !rt.is_empty() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("更新于 {rt}"))
+                                    .font(prop(11.0))
+                                    .color(t.fg_subtle),
+                            );
+                        });
+                    }
+                }
+            });
+        });
+}
+
+fn draw_lang_dot(ui: &mut Ui, name: &str, hex: &str, t: &Theme) {
+    let col = if hex.is_empty() {
+        t.fg_muted
+    } else {
+        crate::theme::hex(hex)
+    };
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let (r, _) = ui.allocate_exact_size(vec2(10.0, 14.0), Sense::hover());
+        ui.painter_at(r).circle_filled(r.center(), 4.5, col);
+        ui.label(RichText::new(name).font(prop(11.5)).color(t.fg_muted));
+    });
+}
+
+fn contrib_level_color(level: u8, mode: Mode) -> Color32 {
+    match (mode, level) {
+        (Mode::Dark, 0) => Color32::from_rgb(0x16, 0x1b, 0x22),
+        (Mode::Dark, 1) => Color32::from_rgb(0x0e, 0x44, 0x29),
+        (Mode::Dark, 2) => Color32::from_rgb(0x00, 0x6d, 0x32),
+        (Mode::Dark, 3) => Color32::from_rgb(0x26, 0xa6, 0x41),
+        (Mode::Dark, _) => Color32::from_rgb(0x39, 0xd3, 0x53),
+        (Mode::Light, 0) => Color32::from_rgb(0xeb, 0xed, 0xf0),
+        (Mode::Light, 1) => Color32::from_rgb(0x9b, 0xe9, 0xa8),
+        (Mode::Light, 2) => Color32::from_rgb(0x40, 0xc4, 0x63),
+        (Mode::Light, 3) => Color32::from_rgb(0x30, 0xa1, 0x4e),
+        (Mode::Light, _) => Color32::from_rgb(0x21, 0x6e, 0x39),
+    }
+}
+
+fn draw_contrib_heatmap(ui: &mut Ui, contrib: &ContributionSummary, t: &Theme) {
+    ui.label(
+        RichText::new(format!("去年共贡献了 {} 项", contrib.total))
+            .font(bold(14.0))
+            .color(t.fg_default),
+    );
+    ui.add_space(6.0);
+
+    Frame::new()
+        .fill(t.bg_default)
+        .stroke(Stroke::new(1.0, t.border_default))
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            let weeks = &contrib.weeks;
+            if weeks.is_empty() {
+                ui.label(
+                    RichText::new("（暂无贡献日历数据）")
+                        .font(prop(12.0))
+                        .color(t.fg_muted),
+                );
+                return;
+            }
+            let num_weeks = weeks.len().max(1);
+            let left_lbl_w = 24.0;
+            let top_lbl_h = 16.0;
+            let avail = (ui.available_width() - left_lbl_w - 6.0).max(200.0);
+            let step = (avail / num_weeks as f32).clamp(6.0, 14.0);
+            let cell = (step - 2.5).max(3.5);
+            let grid_w = left_lbl_w + num_weeks as f32 * step;
+            let grid_h = top_lbl_h + 7.0 * step;
+
+            let (rect, _) = ui.allocate_exact_size(vec2(grid_w, grid_h), Sense::hover());
+            let p = ui.painter_at(rect);
+
+            // 星期标签（一 / 三 / 五）
+            for (row, lbl) in [(1, "一"), (3, "三"), (5, "五")] {
+                let y = rect.min.y + top_lbl_h + row as f32 * step + cell * 0.5;
+                p.text(
+                    pos2(rect.min.x, y),
+                    Align2::LEFT_CENTER,
+                    lbl,
+                    prop(10.0),
+                    t.fg_muted,
+                );
+            }
+
+            let mut last_month = String::new();
+            let mut hovered_tip: Option<(Rect, String)> = None;
+            let pointer = ui.ctx().pointer_hover_pos();
+
+            for (wi, week) in weeks.iter().enumerate() {
+                let x = rect.min.x + left_lbl_w + wi as f32 * step;
+                if let Some(first_day) = week.first() {
+                    if first_day.date.len() >= 7 {
+                        let ym = &first_day.date[0..7];
+                        if ym != last_month {
+                            last_month = ym.to_string();
+                            let m_num: u32 = first_day.date[5..7].parse().unwrap_or(0);
+                            if m_num > 0 {
+                                p.text(
+                                    pos2(x, rect.min.y + 7.0),
+                                    Align2::LEFT_CENTER,
+                                    format!("{m_num}月"),
+                                    prop(10.0),
+                                    t.fg_muted,
+                                );
+                            }
+                        }
+                    }
+                }
+                for (di, day) in week.iter().enumerate().take(7) {
+                    let y = rect.min.y + top_lbl_h + di as f32 * step;
+                    let cr = Rect::from_min_size(pos2(x, y), vec2(cell, cell));
+                    p.rect_filled(
+                        cr,
+                        CornerRadius::same(2),
+                        contrib_level_color(day.level, t.mode),
+                    );
+                    if let Some(pos) = pointer {
+                        if cr.contains(pos) {
+                            p.rect_stroke(
+                                cr,
+                                CornerRadius::same(2),
+                                Stroke::new(1.0, t.fg_default),
+                                StrokeKind::Inside,
+                            );
+                            hovered_tip = Some((
+                                cr,
+                                format!("{}：{} 次贡献", day.date, day.count),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some((cr, tip)) = hovered_tip {
+                ui.interact(
+                    cr,
+                    ui.scope_id().with(("contrib_cell", cr.min.x as i32, cr.min.y as i32)),
+                    Sense::hover(),
+                )
+                .on_hover_text(tip);
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("多").font(prop(10.5)).color(t.fg_muted));
+                    for lvl in (0..=4).rev() {
+                        let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter_at(r).rect_filled(
+                            r,
+                            CornerRadius::same(2),
+                            contrib_level_color(lvl, t.mode),
+                        );
+                    }
+                    ui.label(RichText::new("少").font(prop(10.5)).color(t.fg_muted));
+                });
+            });
+        });
+}
+
+fn draw_contrib_activity(
+    ui: &mut Ui,
+    contrib: &ContributionSummary,
+    t: &Theme,
+    open_repo: &mut Option<String>,
+) {
+    ui.label(
+        RichText::new("贡献活动")
+            .font(bold(14.0))
+            .color(t.fg_default),
+    );
+    ui.add_space(8.0);
+
+    if contrib.commits_by_repo.is_empty() && contrib.created_repos.is_empty() {
+        ui.label(
+            RichText::new("近期暂无公开仓库活动记录")
+                .font(prop(12.5))
+                .color(t.fg_muted),
+        );
+        return;
+    }
+
+    let max_commits = contrib
+        .commits_by_repo
+        .iter()
+        .map(|c| c.count)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    if !contrib.commits_by_repo.is_empty() {
+        let total_commits: u32 = contrib.commits_by_repo.iter().map(|c| c.count).sum();
+        Frame::new()
+            .fill(t.bg_default)
+            .stroke(Stroke::new(1.0, t.border_muted))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "在 {} 个仓库中创建了 {} 个提交",
+                        contrib.commits_by_repo.len(),
+                        total_commits
+                    ))
+                    .font(bold(13.0))
+                    .color(t.fg_default),
+                );
+                ui.add_space(8.0);
+                for item in &contrib.commits_by_repo {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&item.name_with_owner)
+                                    .font(prop(12.5))
+                                    .color(t.accent_fg),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            *open_repo = Some(item.name_with_owner.clone());
+                        }
+                        ui.label(
+                            RichText::new(format!("{} 次提交", item.count))
+                                .font(prop(11.5))
+                                .color(t.fg_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let bar_w = 110.0;
+                            let ratio = (item.count as f32 / max_commits as f32).clamp(0.08, 1.0);
+                            let (r, _) = ui.allocate_exact_size(vec2(bar_w, 8.0), Sense::hover());
+                            let fill_r =
+                                Rect::from_min_size(r.min, vec2(bar_w * ratio, 8.0));
+                            ui.painter_at(r).rect_filled(
+                                fill_r,
+                                CornerRadius::same(4),
+                                contrib_level_color(3, t.mode),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        ui.add_space(8.0);
+    }
+
+    if !contrib.created_repos.is_empty() {
+        Frame::new()
+            .fill(t.bg_default)
+            .stroke(Stroke::new(1.0, t.border_muted))
+            .corner_radius(6)
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "创建了 {} 个存储库",
+                        contrib.created_repos.len()
+                    ))
+                    .font(bold(13.0))
+                    .color(t.fg_default),
+                );
+                ui.add_space(8.0);
+                for cr in &contrib.created_repos {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&cr.name_with_owner)
+                                    .font(prop(12.5))
+                                    .color(t.accent_fg),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            *open_repo = Some(cr.name_with_owner.clone());
+                        }
+                        if let Some((ln, lc)) = &cr.lang {
+                            ui.add_space(8.0);
+                            draw_lang_dot(ui, ln, lc, t);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let date_s = cr.occurred_at.get(0..10).unwrap_or(&cr.occurred_at);
+                            ui.label(
+                                RichText::new(date_s)
+                                    .font(prop(11.5))
+                                    .color(t.fg_subtle),
+                            );
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+    }
 }

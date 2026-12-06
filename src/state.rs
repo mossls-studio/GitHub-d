@@ -23,7 +23,7 @@ pub fn avatar_cache_path() -> Option<std::path::PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")?;
     let mut p = std::path::PathBuf::from(base);
     p.push("github-d");
-    p.push("avatar.bin");
+    p.push("avatar256.bin");
     Some(p)
 }
 
