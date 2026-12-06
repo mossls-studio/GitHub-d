@@ -5,7 +5,7 @@
 //! - `items_cache`：按 `(repo, filter)` 缓存 issue/PR 列表与分页游标
 //! - `detail_cache`：按 `(repo, number)` 缓存已打开过的详情与评论
 
-use crate::model::{Detail, ItemsPayload, Repo};
+use crate::model::{Detail, ItemsPayload, PrFile, Repo};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -33,6 +33,12 @@ enum WriteOp {
         repo: String,
         number: u64,
         detail: Detail,
+    },
+    PrFiles {
+        repo: String,
+        number: u64,
+        etag: Option<String>,
+        files: Vec<PrFile>,
     },
 }
 
@@ -77,6 +83,14 @@ fn open_conn(path: &PathBuf) -> Option<Connection> {
          CREATE TABLE IF NOT EXISTS detail_cache (
              repo TEXT NOT NULL,
              number INTEGER NOT NULL,
+             payload TEXT NOT NULL,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (repo, number)
+         );
+         CREATE TABLE IF NOT EXISTS pr_files_cache (
+             repo TEXT NOT NULL,
+             number INTEGER NOT NULL,
+             etag TEXT,
              payload TEXT NOT NULL,
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (repo, number)
@@ -146,6 +160,20 @@ impl Store {
                                 "INSERT INTO detail_cache (repo, number, payload, updated_at) VALUES (?1, ?2, ?3, ?4)
                                  ON CONFLICT(repo, number) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
                                 params![repo.to_ascii_lowercase(), number as i64, json, ts],
+                            );
+                        }
+                    }
+                    WriteOp::PrFiles {
+                        repo,
+                        number,
+                        etag,
+                        files,
+                    } => {
+                        if let Ok(json) = serde_json::to_string(&files) {
+                            let _ = conn.execute(
+                                "INSERT INTO pr_files_cache (repo, number, etag, payload, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                                 ON CONFLICT(repo, number) DO UPDATE SET etag = excluded.etag, payload = excluded.payload, updated_at = excluded.updated_at",
+                                params![repo.to_ascii_lowercase(), number as i64, etag, json, ts],
                             );
                         }
                     }
@@ -229,6 +257,40 @@ impl Store {
                 repo,
                 number,
                 detail,
+            });
+        }
+    }
+
+    pub fn load_pr_files(&self, repo: &str, number: u64) -> Option<(Option<String>, Vec<PrFile>)> {
+        let guard = self.reader.lock().ok()?;
+        let conn = guard.as_ref()?;
+        let (etag, json): (Option<String>, String) = conn
+            .query_row(
+                "SELECT etag, payload FROM pr_files_cache WHERE repo = ?1 AND number = ?2",
+                params![repo.to_ascii_lowercase(), number as i64],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let files: Vec<PrFile> = serde_json::from_str(&json).ok()?;
+        Some((etag, files))
+    }
+
+    pub fn save_pr_files(
+        &self,
+        repo: String,
+        number: u64,
+        etag: Option<String>,
+        files: Vec<PrFile>,
+    ) {
+        if repo.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::PrFiles {
+                repo,
+                number,
+                etag,
+                files,
             });
         }
     }

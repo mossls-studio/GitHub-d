@@ -9,6 +9,7 @@
 mod api;
 mod app;
 mod cache;
+mod diff;
 mod icons;
 mod md;
 mod model;
@@ -162,6 +163,56 @@ fn selftest() {
         Err(e) => {
             eprintln!("详情失败：{e}");
             std::process::exit(1);
+        }
+    }
+
+    // 顺带验一下 PR 文件变更与 ETag 304 接口
+    let pr_target = items
+        .items
+        .iter()
+        .find(|it| it.kind == model::ItemKind::PullRequest)
+        .map(|it| (first.owner.clone(), first.name.clone(), it.number))
+        .or_else(|| {
+            c.items("rust-lang", "rust", true, false)
+                .ok()
+                .and_then(|p| {
+                    p.items
+                        .into_iter()
+                        .find(|it| it.kind == model::ItemKind::PullRequest)
+                        .map(|it| ("rust-lang".to_string(), "rust".to_string(), it.number))
+                })
+        });
+    if let Some((po, pn, pnum)) = pr_target {
+        let t = Instant::now();
+        match c.pr_files(&po, &pn, pnum, None) {
+            Ok(api::PrFilesResp::Fresh { files, etag }) => {
+                println!(
+                    "PR文件：{po}/{pn}#{pnum} 文件数={} etag={} 耗时={} ms",
+                    files.len(),
+                    etag.is_some(),
+                    t.elapsed().as_millis()
+                );
+                if let Some(tag) = etag.as_deref() {
+                    let t2 = Instant::now();
+                    match c.pr_files(&po, &pn, pnum, Some(tag)) {
+                        Ok(api::PrFilesResp::NotModified) => {
+                            println!("PR文件 ETag 304 命中：耗时={} ms", t2.elapsed().as_millis());
+                        }
+                        Ok(api::PrFilesResp::Fresh { .. }) => {
+                            println!("PR文件 ETag 复验返回 200（可能刚更新）");
+                        }
+                        Err(e) => {
+                            eprintln!("PR文件 ETag 校验失败：{e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            Ok(api::PrFilesResp::NotModified) => println!("PR文件：304 Not Modified"),
+            Err(e) => {
+                eprintln!("PR文件失败：{e}");
+                std::process::exit(1);
+            }
         }
     }
 

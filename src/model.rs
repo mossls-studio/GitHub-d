@@ -89,6 +89,20 @@ pub struct Detail {
     pub changed_files: u64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrFile {
+    pub filename: String,
+    #[serde(default)]
+    pub previous_filename: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub additions: u32,
+    #[serde(default)]
+    pub deletions: u32,
+    #[serde(default)]
+    pub patch: Option<String>,
+}
+
 /// ISO8601（`2026-12-05T18:14:00Z`）→ Unix 秒
 fn parse_iso(s: &str) -> Option<i64> {
     if s.len() < 19 {

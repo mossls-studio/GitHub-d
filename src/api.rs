@@ -299,6 +299,14 @@ mod wincred {
     }
 }
 
+pub enum PrFilesResp {
+    NotModified,
+    Fresh {
+        files: Vec<PrFile>,
+        etag: Option<String>,
+    },
+}
+
 pub struct Client {
     agent: ureq::Agent,
     token: String,
@@ -662,6 +670,46 @@ impl Client {
             additions: gu(node, &["additions"]),
             deletions: gu(node, &["deletions"]),
             changed_files: gu(node, &["changedFiles"]),
+        })
+    }
+
+    /// REST 拉取 PR 文件变更列表（支持 ETag 304 条件请求）
+    pub fn pr_files(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        etag: Option<&str>,
+    ) -> Result<PrFilesResp, String> {
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/pulls/{number}/files?per_page=100"
+        );
+        let mut req = self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tag) = etag.filter(|s| !s.is_empty()) {
+            req = req.set("If-None-Match", tag);
+        }
+
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(304, _)) => return Ok(PrFilesResp::NotModified),
+            Err(e) => return Err(format!("拉取 PR 文件失败：{e}")),
+        };
+        if resp.status() == 304 {
+            return Ok(PrFilesResp::NotModified);
+        }
+        let new_etag = resp.header("etag").map(|s| s.to_string());
+        let files: Vec<PrFile> = resp
+            .into_json()
+            .map_err(|e| format!("PR 文件解析失败：{e}"))?;
+        Ok(PrFilesResp::Fresh {
+            files,
+            etag: new_etag,
         })
     }
 }

@@ -48,6 +48,19 @@ pub enum Msg {
         res: Result<Detail, String>,
         ms: u128,
     },
+    PrFiles {
+        seq: u64,
+        repo: String,
+        number: u64,
+        res: Result<crate::api::PrFilesResp, String>,
+        ms: u128,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailTab {
+    Conversation,
+    Files,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +105,12 @@ pub struct App {
     detail_loading: bool,
     detail_error: Option<String>,
     detail_seq: u64,
+    detail_tab: DetailTab,
+    detail_wide: bool,
+    pr_files_loading: bool,
+    pr_files_error: Option<String>,
+    pr_files_seq: u64,
+    diff: crate::diff::DiffState,
 
     status: String,
     last_ms: Option<u128>,
@@ -166,6 +185,12 @@ impl App {
             detail_loading: false,
             detail_error: None,
             detail_seq: 0,
+            detail_tab: DetailTab::Conversation,
+            detail_wide: false,
+            pr_files_loading: false,
+            pr_files_error: None,
+            pr_files_seq: 0,
+            diff: crate::diff::DiffState::default(),
             status: "正在读取本机凭据…".to_string(),
             last_ms: None,
             state,
@@ -418,6 +443,35 @@ impl App {
                     }
                 }
             }
+            Msg::PrFiles {
+                seq,
+                repo,
+                number,
+                res,
+                ms,
+            } => {
+                if seq != self.pr_files_seq {
+                    return;
+                }
+                self.pr_files_loading = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok(crate::api::PrFilesResp::NotModified) => {
+                        self.pr_files_error = None;
+                        self.status = format!("Diff 已是最新（304）· {} ms", ms);
+                    }
+                    Ok(crate::api::PrFilesResp::Fresh { files, etag }) => {
+                        self.pr_files_error = None;
+                        self.status = format!("{} 个变更文件 · {} ms · REST", files.len(), ms);
+                        self.diff.set_files(files.clone());
+                        self.store.save_pr_files(repo, number, etag, files);
+                    }
+                    Err(e) => {
+                        self.pr_files_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
         }
     }
 
@@ -545,7 +599,55 @@ impl App {
         }
         if let Some(n) = self.selected_item {
             self.request_detail(n);
+            if self.detail_tab == DetailTab::Files
+                && self
+                    .detail
+                    .as_ref()
+                    .map(|d| d.kind == ItemKind::PullRequest)
+                    .unwrap_or(false)
+            {
+                self.request_pr_files(n);
+            }
         }
+    }
+
+    fn request_pr_files(&mut self, number: u64) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name) = (repo.owner.clone(), repo.name.clone());
+        let full = repo.name_with_owner.clone();
+
+        let etag = if let Some((tag, cached_files)) = self.store.load_pr_files(&full, number) {
+            if self.diff.files.is_empty() && !cached_files.is_empty() {
+                self.diff.set_files(cached_files);
+                self.status = "已显示缓存 Diff · 正在校验 ETag…".to_string();
+            }
+            tag
+        } else {
+            None
+        };
+
+        self.pr_files_loading = true;
+        self.pr_files_error = None;
+        self.pr_files_seq += 1;
+        let seq = self.pr_files_seq;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.pr_files(&owner, &name, number, etag.as_deref());
+            let _ = tx.send(Msg::PrFiles {
+                seq,
+                repo: full,
+                number,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn request_detail(&mut self, number: u64) {
@@ -641,8 +743,22 @@ impl App {
         crate::state::save(&self.state);
     }
 
+    fn close_detail(&mut self) {
+        self.selected_item = None;
+        self.detail_wide = false;
+        self.detail_tab = DetailTab::Conversation;
+        self.pr_files_loading = false;
+        self.pr_files_error = None;
+        self.diff.clear();
+    }
+
     fn open_item(&mut self, number: u64) {
         self.selected_item = Some(number);
+        self.detail_tab = DetailTab::Conversation;
+        self.detail_wide = false;
+        self.pr_files_loading = false;
+        self.pr_files_error = None;
+        self.diff.clear();
         let cached = self
             .selected_repo
             .and_then(|i| self.repos.get(i))
@@ -1067,199 +1183,281 @@ impl App {
     }
 
     fn detail_panel(&mut self, ui: &mut Ui, t: &Theme) {
+        if self.detail_wide {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                self.detail_panel_body(ui, t);
+            });
+        } else {
+            egui::Panel::right("detail")
+                .default_size(460.0)
+                .min_size(320.0)
+                .max_size(900.0)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(t.bg_default).inner_margin(Margin::ZERO))
+                .show(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter()
+                        .vline(r.left(), r.y_range(), Stroke::new(1.0, t.border_default));
+                    self.detail_panel_body(ui, t);
+                });
+        }
+    }
+
+    fn detail_panel_body(&mut self, ui: &mut Ui, t: &Theme) {
         let mut want_close = false;
+        let mut want_tab: Option<DetailTab> = None;
+        let mut want_wide: Option<bool> = None;
 
-        egui::Panel::right("detail")
-            .default_size(460.0)
-            .min_size(320.0)
-            .max_size(900.0)
-            .show_separator_line(false)
-            .frame(Frame::new().fill(t.bg_default).inner_margin(Margin::ZERO))
+        Frame::new()
+            .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
-                let r = ui.max_rect();
-                ui.painter()
-                    .vline(r.left(), r.y_range(), Stroke::new(1.0, t.border_default));
-
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        Frame::new()
-                            .inner_margin(Margin::symmetric(18, 14))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    if primer_button(ui, "关闭", t, false).clicked() {
-                                        want_close = true;
-                                    }
-                                    if self.detail_loading {
-                                        ui.add_space(4.0);
-                                        let (r, _) =
-                                            ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
-                                        icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
-                                    }
-                                });
-                                ui.add_space(10.0);
-
-                                if let Some(err) = &self.detail_error {
-                                    ui.label(
-                                        RichText::new(err).font(prop(13.0)).color(t.danger),
-                                    );
-                                    return;
-                                }
-
-                                let Some(d) = &self.detail else {
-                                    ui.label(
-                                        RichText::new("加载中…")
-                                            .font(prop(13.0))
-                                            .color(t.fg_muted),
-                                    );
-                                    return;
-                                };
-
-                                // 标题
-                                ui.horizontal(|ui| {
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
-                                    draw_state_icon(
-                                        &ui.painter_at(r),
-                                        r.center(),
-                                        8.0,
-                                        d.kind,
-                                        d.state,
-                                        t,
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&d.title)
-                                                .font(bold(16.0))
-                                                .color(t.fg_default),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                                ui.add_space(4.0);
-
-                                let meta = format!(
-                                    "#{} · {} · {} 在 {} 打开",
-                                    d.number,
-                                    state_text(d.state, d.kind),
-                                    d.author,
-                                    abs_time(&d.created_at)
-                                );
-                                ui.label(
-                                    RichText::new(meta).font(prop(12.5)).color(t.fg_muted),
-                                );
-
-                                if !d.labels.is_empty() {
-                                    ui.add_space(8.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for l in &d.labels {
-                                            let w = md::text_width(
-                                                ui.painter(),
-                                                &l.name,
-                                                &prop(11.5),
-                                            ) + 14.0;
-                                            let (r, _) = ui.allocate_exact_size(
-                                                vec2(w, 20.0),
-                                                Sense::hover(),
-                                            );
-                                            draw_pill(&ui.painter_at(r), r.min, l, t);
-                                        }
-                                    });
-                                }
-
-                                if d.kind == ItemKind::PullRequest {
-                                    ui.add_space(8.0);
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format!("+{}", d.additions))
-                                                .font(mono(12.5))
-                                                .color(t.diff_add_fg),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("−{}", d.deletions))
-                                                .font(mono(12.5))
-                                                .color(t.diff_del_fg),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{} 个文件改动",
-                                                d.changed_files
-                                            ))
-                                            .font(prop(12.5))
-                                            .color(t.fg_muted),
-                                        );
-                                    });
-                                }
-
-                                ui.add_space(12.0);
-                                if d.body.trim().is_empty() {
-                                    ui.label(
-                                        RichText::new("（没有正文）")
-                                            .font(prop(13.0))
-                                            .color(t.fg_subtle),
-                                    );
-                                } else {
-                                    md::render(ui, &d.body, t);
-                                }
-
-                                ui.add_space(16.0);
-                                let y = ui.cursor().top();
-                                let xr = ui.available_rect_before_wrap().x_range();
-                                ui.painter().hline(
-                                    xr,
-                                    y,
-                                    Stroke::new(1.0, t.border_muted),
-                                );
-                                ui.add_space(12.0);
-
-                                ui.label(
-                                    RichText::new(format!("{} 条评论", d.comment_total))
-                                        .font(bold(13.0))
-                                        .color(t.fg_default),
-                                );
-                                ui.add_space(8.0);
-
-                                for c in &d.comments {
-                                    Frame::new()
-                                        .fill(t.bg_default)
-                                        .stroke(Stroke::new(1.0, t.border_default))
-                                        .corner_radius(6)
-                                        .inner_margin(Margin::same(12))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                let (r, _) = ui.allocate_exact_size(
-                                                    vec2(20.0, 20.0),
-                                                    Sense::hover(),
-                                                );
-                                                avatar(
-                                                    &ui.painter_at(r),
-                                                    r.center(),
-                                                    10.0,
-                                                    &c.author,
-                                                    t,
-                                                );
-                                                ui.label(
-                                                    RichText::new(&c.author)
-                                                        .font(bold(12.5))
-                                                        .color(t.fg_default),
-                                                );
-                                                ui.label(
-                                                    RichText::new(rel_time(&c.created_at))
-                                                        .font(prop(12.0))
-                                                        .color(t.fg_muted),
-                                                );
-                                            });
-                                            ui.add_space(6.0);
-                                            md::render(ui, &c.body, t);
-                                        });
-                                    ui.add_space(8.0);
-                                }
-                            });
-                    });
+                ui.horizontal(|ui| {
+                    if primer_button(ui, "关闭", t, false).clicked() {
+                        want_close = true;
+                    }
+                    if let Some(d) = &self.detail {
+                        if d.kind == ItemKind::PullRequest {
+                            ui.add_space(6.0);
+                            if chip_button(
+                                ui,
+                                "对话",
+                                self.detail_tab == DetailTab::Conversation,
+                                t,
+                            )
+                            .clicked()
+                            {
+                                want_tab = Some(DetailTab::Conversation);
+                            }
+                            let files_label = if d.changed_files > 0 {
+                                format!("文件变更 ({})", d.changed_files)
+                            } else {
+                                "文件变更".to_string()
+                            };
+                            if chip_button(
+                                ui,
+                                &files_label,
+                                self.detail_tab == DetailTab::Files,
+                                t,
+                            )
+                            .clicked()
+                            {
+                                want_tab = Some(DetailTab::Files);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        let wide_label = if self.detail_wide { "还原" } else { "宽屏" };
+                        if primer_button(ui, wide_label, t, false).clicked() {
+                            want_wide = Some(!self.detail_wide);
+                        }
+                    }
+                    if self.detail_loading || self.pr_files_loading {
+                        ui.add_space(4.0);
+                        let (r, _) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
+                        icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
+                    }
+                });
             });
 
+        let y = ui.cursor().top();
+        let xr = ui.available_rect_before_wrap().x_range();
+        ui.painter()
+            .hline(xr, y, Stroke::new(1.0, t.border_muted));
+
+        if self.detail_tab == DetailTab::Files {
+            if let Some(err) = &self.pr_files_error {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(18, 14))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
+                    });
+            } else if self.diff.files.is_empty() && self.pr_files_loading {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(18, 14))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("正在拉取 PR 文件变更…")
+                                .font(prop(13.0))
+                                .color(t.fg_muted),
+                        );
+                    });
+            } else {
+                crate::diff::draw(ui, &mut self.diff, t);
+            }
+        } else {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    Frame::new()
+                        .inner_margin(Margin::symmetric(18, 14))
+                        .show(ui, |ui| {
+                            if let Some(err) = &self.detail_error {
+                                ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
+                                return;
+                            }
+
+                            let Some(d) = &self.detail else {
+                                ui.label(
+                                    RichText::new("加载中…")
+                                        .font(prop(13.0))
+                                        .color(t.fg_muted),
+                                );
+                                return;
+                            };
+
+                            // 标题
+                            ui.horizontal(|ui| {
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(18.0, 22.0), Sense::hover());
+                                draw_state_icon(
+                                    &ui.painter_at(r),
+                                    r.center(),
+                                    8.0,
+                                    d.kind,
+                                    d.state,
+                                    t,
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&d.title)
+                                            .font(bold(16.0))
+                                            .color(t.fg_default),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.add_space(4.0);
+
+                            let meta = format!(
+                                "#{} · {} · {} 在 {} 打开",
+                                d.number,
+                                state_text(d.state, d.kind),
+                                d.author,
+                                abs_time(&d.created_at)
+                            );
+                            ui.label(RichText::new(meta).font(prop(12.5)).color(t.fg_muted));
+
+                            if !d.labels.is_empty() {
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for l in &d.labels {
+                                        let w = md::text_width(
+                                            ui.painter(),
+                                            &l.name,
+                                            &prop(11.5),
+                                        ) + 14.0;
+                                        let (r, _) =
+                                            ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                                        draw_pill(&ui.painter_at(r), r.min, l, t);
+                                    }
+                                });
+                            }
+
+                            if d.kind == ItemKind::PullRequest {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("+{}", d.additions))
+                                            .font(mono(12.5))
+                                            .color(t.diff_add_fg),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("−{}", d.deletions))
+                                            .font(mono(12.5))
+                                            .color(t.diff_del_fg),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} 个文件改动",
+                                            d.changed_files
+                                        ))
+                                        .font(prop(12.5))
+                                        .color(t.fg_muted),
+                                    );
+                                });
+                            }
+
+                            ui.add_space(12.0);
+                            if d.body.trim().is_empty() {
+                                ui.label(
+                                    RichText::new("（没有正文）")
+                                        .font(prop(13.0))
+                                        .color(t.fg_subtle),
+                                );
+                            } else {
+                                md::render(ui, &d.body, t);
+                            }
+
+                            ui.add_space(16.0);
+                            let y = ui.cursor().top();
+                            let xr = ui.available_rect_before_wrap().x_range();
+                            ui.painter()
+                                .hline(xr, y, Stroke::new(1.0, t.border_muted));
+                            ui.add_space(12.0);
+
+                            ui.label(
+                                RichText::new(format!("{} 条评论", d.comment_total))
+                                    .font(bold(13.0))
+                                    .color(t.fg_default),
+                            );
+                            ui.add_space(8.0);
+
+                            for c in &d.comments {
+                                Frame::new()
+                                    .fill(t.bg_default)
+                                    .stroke(Stroke::new(1.0, t.border_default))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let (r, _) = ui.allocate_exact_size(
+                                                vec2(20.0, 20.0),
+                                                Sense::hover(),
+                                            );
+                                            avatar(
+                                                &ui.painter_at(r),
+                                                r.center(),
+                                                10.0,
+                                                &c.author,
+                                                t,
+                                            );
+                                            ui.label(
+                                                RichText::new(&c.author)
+                                                    .font(bold(12.5))
+                                                    .color(t.fg_default),
+                                            );
+                                            ui.label(
+                                                RichText::new(rel_time(&c.created_at))
+                                                    .font(prop(12.0))
+                                                    .color(t.fg_muted),
+                                            );
+                                        });
+                                        ui.add_space(6.0);
+                                        md::render(ui, &c.body, t);
+                                    });
+                                ui.add_space(8.0);
+                            }
+                        });
+                });
+        }
+
         if want_close {
-            self.selected_item = None;
+            self.close_detail();
+        }
+        if let Some(tab) = want_tab {
+            self.detail_tab = tab;
+            if tab == DetailTab::Files {
+                self.detail_wide = true;
+                if self.diff.files.is_empty() {
+                    if let Some(n) = self.selected_item {
+                        self.request_pr_files(n);
+                    }
+                }
+            } else {
+                self.detail_wide = false;
+            }
+        }
+        if let Some(wide) = want_wide {
+            self.detail_wide = wide;
         }
     }
 
@@ -1330,13 +1528,14 @@ impl eframe::App for App {
             || self.items_loading
             || self.items_loading_more
             || self.detail_loading
+            || self.pr_files_loading
         {
             self.ctx
                 .request_repaint_after(Duration::from_millis(200));
         }
 
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.selected_item = None;
+            self.close_detail();
         }
         if ui.input(|i| {
             i.key_pressed(egui::Key::F5)
@@ -1354,7 +1553,9 @@ impl eframe::App for App {
         if self.selected_item.is_some() {
             self.detail_panel(ui, &t);
         }
-        self.main_panel(ui, &t);
+        if !(self.selected_item.is_some() && self.detail_wide) {
+            self.main_panel(ui, &t);
+        }
     }
 }
 
