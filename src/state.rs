@@ -10,6 +10,23 @@ pub struct State {
     pub last_repo: Option<String>,
     pub dark: Option<bool>,
     pub recent_repos: Vec<String>,
+    pub win_size: Option<[f32; 2]>,
+    pub win_pos: Option<[f32; 2]>,
+    pub maximized: Option<bool>,
+}
+
+fn read_pair(v: &Value, key: &str) -> Option<[f32; 2]> {
+    let arr = v.get(key)?.as_array()?;
+    if arr.len() != 2 {
+        return None;
+    }
+    let a = arr[0].as_f64()? as f32;
+    let b = arr[1].as_f64()? as f32;
+    if a.is_finite() && b.is_finite() {
+        Some([a, b])
+    } else {
+        None
+    }
 }
 
 fn path() -> Option<std::path::PathBuf> {
@@ -49,6 +66,9 @@ pub fn load() -> State {
                     .collect()
             })
             .unwrap_or_default(),
+        win_size: read_pair(&v, "win_size"),
+        win_pos: read_pair(&v, "win_pos"),
+        maximized: v.get("maximized").and_then(|x| x.as_bool()),
     }
 }
 
@@ -63,6 +83,9 @@ pub fn save(state: &State) {
         "last_repo": state.last_repo,
         "dark": state.dark,
         "recent_repos": state.recent_repos,
+        "win_size": state.win_size,
+        "win_pos": state.win_pos,
+        "maximized": state.maximized,
     });
     let _ = std::fs::write(&p, v.to_string());
 }

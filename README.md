@@ -4,12 +4,27 @@ GitHub 的第三方桌面客户端。目标是解决网页版的两个慢点：*
 
 ## 现在的状态
 
-**界面已开工，首个可运行版本已落地（2026-12-06）。**
+**v1.0.0 日用版本已落地（2026-12-06）。**
 
-- 仓库侧栏 + issue/PR 列表 + 详情与评论三栏跑通，一屏一次 GraphQL 请求
-- 界面用 GitHub Primer 设计语言（明暗两套令牌，见 `src/theme.rs`）
-- 实测：仓库列表 1.2~1.9 s、列表 0.46 s、详情 0.5~0.8 s（一次请求一个数）
-- 还没做：sqlite 缓存 + ETag（目标二次打开 < 100 ms）、写操作（评论 / 改状态）、diff 页
+- **极速冷启动**：Windows 凭据管理器直读（毫秒级）+ `glow` 轻量渲染后端 + 三层防闪白（`DWMWA_CLOAK` + 背景画刷 + `clear_color`），首帧可用约 270~300 ms
+- **本地缓存与离线容错**：SQLite（WAL 模式，异步写入线程）缓存仓库、列表、详情与 PR 文件变更，支持 ETag 304 条件请求；断网时自动展示本地缓存并附顶部重试横幅
+- **一屏一次请求与分页**：仓库侧栏、issue / PR 列表（含 GraphQL 游标分页「加载更多」）与详情面板，支持明暗 Primer 主题切换
+- **PR Diff 视图**：文件树 + 虚拟化三色 Unified Diff 高亮（超大文件自动折叠 + 宽屏阅读模式）
+- **导航、通知与全局搜索**：顶栏 `owner/repo` / URL 快速跳转（`Ctrl+K`）、通知收件箱（支持标为已读）、跨仓全局搜索与常用筛选 chip
+- **轻量写操作**：发表评论（Markdown 编辑/预览 + `Ctrl+Enter` 发送）、关闭/重开 issue 或 PR（二次确认）、新建 Issue、标签多选管理
+- **Markdown 增强与窗口记忆**：支持 GFM 表格、代码块语法着色与一键复制、可点击链接/图片占位、任务列表、删除线/斜体；自动记忆窗口尺寸、位置与最大化状态
+
+## 快捷键
+
+| 快捷键 | 作用 |
+|---|---|
+| `Ctrl+K` | 聚焦顶栏仓库快速跳转框 |
+| `F5` / `Ctrl+R` | 刷新当前视图数据 |
+| `j` / `k` 或 `↓` / `↑` | 列表中上下切换选中条目 |
+| `o` | 在浏览器中打开当前条目 |
+| `c` | 复制当前条目链接到剪贴板 |
+| `Ctrl+Enter` | 在评论输入框中直接发送评论 |
+| `Esc` | 依次关闭新建弹窗、标签编辑器或详情面板 |
 
 ## 跑起来
 
@@ -52,12 +67,17 @@ cargo run -- --shot D:\暂时\a.bmp --repo rust-lang/rust --shot-delay-ms 9000 [
 ## 目录
 
 ```
-src\main.rs      入口：装字体、起窗口、--selftest / --shot 两个开发参数
-src\app.rs       界面：顶栏 / 仓库侧栏 / issue·PR 列表 / 详情面板 / 状态栏
+src\main.rs      入口：凭据预取、装字体、恢复窗口几何、起窗口、--selftest / --shot / --timing
+src\app.rs       界面：顶栏 / 仓库侧栏 / issue·PR 列表 / 详情与写操作 / 通知 / 全局搜索 / 状态栏
 src\theme.rs     Primer 令牌（明暗两套）→ egui Style
-src\api.rs       GraphQL 客户端（ureq 连接复用），三个查询
-src\model.rs     数据模型 + 相对时间
-src\md.rs        markdown-lite 渲染（正文与评论）
+src\api.rs       GraphQL v4 + REST v3 客户端（Windows 凭据直读、ETag 304、读写接口）
+src\cache.rs     SQLite（WAL 模式）多仓库/详情/PR Diff 本地缓存与异步写入线程
+src\diff.rs      PR Unified Diff 解析、文件侧栏与虚拟化三色渲染
+src\state.rs     轻量状态持久化（上次仓库、明暗主题、最近访问、窗口尺寸位置）
+src\win.rs       Windows DWM 防闪白隐身与沉浸式暗色标题栏同步
+src\timing.rs    冷启动分阶段打点日志（--timing）
+src\model.rs     数据模型 + 相对/绝对时间格式化
+src\md.rs        markdown-lite 渲染（表格、代码块着色与复制、可点击链接、任务列表）
 src\icons.rs     Octicon 风格图标，全部 painter 现画
 src\shot.rs      开发用：窗口渲染结果写 BMP
 

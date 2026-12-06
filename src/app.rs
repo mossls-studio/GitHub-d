@@ -213,6 +213,7 @@ pub struct App {
     win: crate::win::WinSurface,
     cloaked: bool,
     frame_count: u8,
+    last_win_save: Instant,
 }
 
 impl App {
@@ -323,6 +324,7 @@ impl App {
             win,
             cloaked: true,
             frame_count: 0,
+            last_win_save: Instant::now(),
         };
 
         if let Some((login, repos)) = cached_repos {
@@ -1763,16 +1765,47 @@ impl App {
             }
             ui.add_space(10.0);
 
-            if let Some(err) = &self.items_error {
-                ui.add_space(20.0);
-                ui.vertical_centered(|ui| {
-                    ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
-                });
-                return;
+            let visible = self.visible_items();
+            let net_err = self.items_error.as_deref().or(self.repos_error.as_deref());
+            let mut want_retry = false;
+            let mut abort_empty_err = false;
+            if let Some(err) = net_err {
+                if visible.is_empty() && self.items.items.is_empty() {
+                    ui.add_space(20.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
+                        ui.add_space(8.0);
+                        if primer_button(ui, "重试", t, false).clicked() {
+                            want_retry = true;
+                        }
+                    });
+                    abort_empty_err = true;
+                } else {
+                    Frame::new()
+                        .fill(t.bg_muted)
+                        .stroke(Stroke::new(1.0, t.danger))
+                        .corner_radius(6)
+                        .inner_margin(Margin::symmetric(12, 6))
+                        .outer_margin(Margin::symmetric(14, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("当前显示本地缓存 · 网络异常：{err}"))
+                                        .font(prop(12.0))
+                                        .color(t.danger),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if primer_button(ui, "重试", t, false).clicked() {
+                                        want_retry = true;
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
             }
 
-            let visible = self.visible_items();
-            if visible.is_empty() && !self.items_loading {
+            if !abort_empty_err && visible.is_empty() && !self.items_loading {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
                     ui.label(
@@ -1786,6 +1819,12 @@ impl App {
                             .color(t.fg_subtle),
                     );
                 });
+                return;
+            }
+            if abort_empty_err {
+                if want_retry {
+                    self.refresh_all();
+                }
                 return;
             }
 
@@ -1854,6 +1893,9 @@ impl App {
             }
             if want_more {
                 self.request_more();
+            }
+            if want_retry {
+                self.refresh_all();
             }
         });
 
@@ -2205,6 +2247,7 @@ impl App {
         let mut want_send_comment: Option<u64> = None;
         let mut want_open_labels: Option<Vec<String>> = None;
         let mut want_save_labels: Option<u64> = None;
+        let mut want_retry_detail: Option<u64> = None;
 
         Frame::new()
             .inner_margin(Margin::symmetric(18, 12))
@@ -2328,8 +2371,46 @@ impl App {
                         .inner_margin(Margin::symmetric(18, 14))
                         .show(ui, |ui| {
                             if let Some(err) = &self.detail_error {
-                                ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
-                                return;
+                                if self.detail.is_none() {
+                                    ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
+                                    ui.add_space(8.0);
+                                    if let Some(n) = self.selected_item {
+                                        if primer_button(ui, "重试", t, false).clicked() {
+                                            want_retry_detail = Some(n);
+                                        }
+                                    }
+                                    return;
+                                }
+                                let n_opt = self.detail.as_ref().map(|d| d.number);
+                                Frame::new()
+                                    .fill(t.bg_muted)
+                                    .stroke(Stroke::new(1.0, t.danger))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "当前显示本地缓存 · 刷新失败：{err}"
+                                                ))
+                                                .font(prop(12.0))
+                                                .color(t.danger),
+                                            );
+                                            if let Some(n) = n_opt {
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if primer_button(ui, "重试", t, false)
+                                                            .clicked()
+                                                        {
+                                                            want_retry_detail = Some(n);
+                                                        }
+                                                    },
+                                                );
+                                            }
+                                        });
+                                    });
+                                ui.add_space(8.0);
                             }
 
                             let Some(d) = &self.detail else {
@@ -2696,6 +2777,9 @@ impl App {
         if let Some(num) = want_save_labels {
             self.request_set_labels(num);
         }
+        if let Some(num) = want_retry_detail {
+            self.request_detail(num);
+        }
         if let Some(tab) = want_tab {
             self.detail_tab = tab;
             if tab == DetailTab::Files {
@@ -2807,6 +2891,57 @@ impl App {
         }
     }
 
+    fn sync_window_state(&mut self) {
+        if self.shot.is_some() || self.last_win_save.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_win_save = Instant::now();
+        let (inner, outer, maximized, minimized) = self.ctx.input(|i| {
+            let vp = i.viewport();
+            (
+                vp.inner_rect,
+                vp.outer_rect,
+                vp.maximized,
+                vp.minimized.unwrap_or(false),
+            )
+        });
+        if minimized {
+            return;
+        }
+        let mut changed = false;
+        if let Some(m) = maximized {
+            if self.state.maximized != Some(m) {
+                self.state.maximized = Some(m);
+                changed = true;
+            }
+        }
+        if maximized != Some(true) {
+            if let Some(r) = inner {
+                let (w, h) = (r.width(), r.height());
+                if w >= 960.0 && h >= 600.0 {
+                    let prev = self.state.win_size.unwrap_or([0.0, 0.0]);
+                    if (prev[0] - w).abs() > 2.0 || (prev[1] - h).abs() > 2.0 {
+                        self.state.win_size = Some([w, h]);
+                        changed = true;
+                    }
+                }
+            }
+            if let Some(r) = outer {
+                let (x, y) = (r.min.x, r.min.y);
+                if x >= -500.0 && y >= -500.0 {
+                    let prev = self.state.win_pos.unwrap_or([f32::NEG_INFINITY, f32::NEG_INFINITY]);
+                    if (prev[0] - x).abs() > 2.0 || (prev[1] - y).abs() > 2.0 {
+                        self.state.win_pos = Some([x, y]);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            crate::state::save(&self.state);
+        }
+    }
+
     fn status_bar(&mut self, ui: &mut Ui, t: &Theme) {
         egui::Panel::bottom("status")
             .exact_size(28.0)
@@ -2867,6 +3002,7 @@ impl eframe::App for App {
             }
         }
         self.drain();
+        self.sync_window_state();
         self.maybe_shoot();
 
         // 兜底重绘：后台线程已通过 ctx_slot 主动唤醒，这里仅作低频保险

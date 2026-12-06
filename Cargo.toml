@@ -1,6 +1,6 @@
 [package]
 name = "github-d"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "GitHub 第三方桌面客户端（egui + GraphQL，Primer 设计语言）"
 
