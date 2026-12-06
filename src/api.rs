@@ -139,6 +139,130 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }"#;
 
+const Q_REPO_HOME: &str = r#"
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    description
+    homepageUrl
+    stargazerCount
+    forkCount
+    watchers { totalCount }
+    defaultBranchRef { name }
+    licenseInfo { spdxId name }
+    latestRelease { tagName }
+    repositoryTopics(first: 10) { nodes { topic { name } } }
+    tree: object(expression: "HEAD:") {
+      ... on Tree {
+        entries {
+          name
+          type
+          object { ... on Blob { byteSize } }
+        }
+      }
+    }
+    readmeMd: object(expression: "HEAD:README.md") { ... on Blob { text } }
+    readmeLower: object(expression: "HEAD:readme.md") { ... on Blob { text } }
+    readmePlain: object(expression: "HEAD:README") { ... on Blob { text } }
+  }
+}"#;
+
+const Q_REPO_OBJECT: &str = r#"
+query($owner: String!, $name: String!, $expr: String!) {
+  repository(owner: $owner, name: $name) {
+    object(expression: $expr) {
+      __typename
+      ... on Tree {
+        entries {
+          name
+          type
+          object { ... on Blob { byteSize } }
+        }
+      }
+      ... on Blob {
+        byteSize
+        isBinary
+        text
+      }
+    }
+  }
+}"#;
+
+const Q_VIEWER_PROFILE: &str = r#"
+query {
+  viewer {
+    login
+    name
+    bio
+    company
+    location
+    websiteUrl
+    followers { totalCount }
+    following { totalCount }
+    repositories { totalCount }
+    pinnedItems(first: 6, types: REPOSITORY) {
+      nodes {
+        ... on Repository {
+          nameWithOwner
+          description
+          stargazerCount
+          primaryLanguage { name color }
+        }
+      }
+    }
+  }
+}"#;
+
+const Q_VIEWER_STARS: &str = r#"
+query {
+  viewer {
+    starredRepositories(first: 50, orderBy: {field: STARRED_AT, direction: DESC}) {
+      nodes {
+        nameWithOwner
+        description
+        stargazerCount
+        updatedAt
+        primaryLanguage { name color }
+      }
+    }
+  }
+}"#;
+
+const Q_VIEWER_GISTS: &str = r#"
+query {
+  viewer {
+    gists(first: 30, privacy: ALL, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes {
+        name
+        description
+        isPublic
+        updatedAt
+        files { name size text }
+      }
+    }
+  }
+}"#;
+
+const Q_VIEWER_ORGS: &str = r#"
+query {
+  viewer {
+    organizations(first: 20) {
+      nodes {
+        login
+        name
+        description
+        repositories(first: 6, orderBy: {field: PUSHED_AT, direction: DESC}) {
+          nodes {
+            nameWithOwner
+            description
+            stargazerCount
+            primaryLanguage { name color }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
 /// 从本机凭据管理器取 GitHub token（慢路径：起一个 git 进程，Git Credential Manager 要 700 ms+）
 pub fn token_from_git() -> Result<String, String> {
     let mut child = Command::new("git")
@@ -1031,5 +1155,259 @@ impl Client {
             })
             .filter(|l| !l.name.is_empty())
             .collect())
+    }
+
+    fn parse_tree_entries(v: Option<&Value>) -> Vec<TreeEntry> {
+        let mut entries: Vec<TreeEntry> = v
+            .and_then(|t| t.get("entries"))
+            .and_then(|e| e.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|e| TreeEntry {
+                        name: gs(e, &["name"]),
+                        is_dir: gs(e, &["type"]) == "tree",
+                        size: gu(e, &["object", "byteSize"]),
+                    })
+                    .filter(|e| !e.name.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        entries
+    }
+
+    fn parse_pinned_repo(n: &Value) -> Option<PinnedRepo> {
+        let name_with_owner = gs(n, &["nameWithOwner"]);
+        if name_with_owner.is_empty() {
+            return None;
+        }
+        let lang = get(n, &["primaryLanguage"])
+            .filter(|x| !x.is_null())
+            .map(|l| (gs(l, &["name"]), gs(l, &["color"])));
+        Some(PinnedRepo {
+            name_with_owner,
+            description: gs(n, &["description"]),
+            stars: gu(n, &["stargazerCount"]) as u32,
+            lang,
+        })
+    }
+
+    /// 仓库首页：一次 GraphQL 拉取元信息 + 根目录树 + README
+    pub fn repo_home(&self, owner: &str, name: &str) -> Result<RepoHome, String> {
+        let data = self.post(Q_REPO_HOME, json!({ "owner": owner, "name": name }))?;
+        let Some(repo) = get(&data, &["repository"]).filter(|x| !x.is_null()) else {
+            return Err(format!("仓库 {owner}/{name} 不存在或没有权限"));
+        };
+
+        let spdx = gs(repo, &["licenseInfo", "spdxId"]);
+        let license = if !spdx.is_empty() && spdx != "NOASSERTION" {
+            spdx
+        } else {
+            gs(repo, &["licenseInfo", "name"])
+        };
+        let topics = get(repo, &["repositoryTopics", "nodes"])
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|t| gs(t, &["topic", "name"]))
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let (readme, readme_name) = if let Some(t) = get(repo, &["readmeMd", "text"]).and_then(|x| x.as_str()) {
+            (Some(t.to_string()), "README.md".to_string())
+        } else if let Some(t) = get(repo, &["readmeLower", "text"]).and_then(|x| x.as_str()) {
+            (Some(t.to_string()), "readme.md".to_string())
+        } else if let Some(t) = get(repo, &["readmePlain", "text"]).and_then(|x| x.as_str()) {
+            (Some(t.to_string()), "README".to_string())
+        } else {
+            (None, String::new())
+        };
+
+        let latest_release = get(repo, &["latestRelease", "tagName"])
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        Ok(RepoHome {
+            default_branch: {
+                let b = gs(repo, &["defaultBranchRef", "name"]);
+                if b.is_empty() { "main".to_string() } else { b }
+            },
+            description: gs(repo, &["description"]),
+            homepage_url: gs(repo, &["homepageUrl"]),
+            stars: gu(repo, &["stargazerCount"]) as u32,
+            forks: gu(repo, &["forkCount"]) as u32,
+            watchers: gu(repo, &["watchers", "totalCount"]) as u32,
+            license,
+            topics,
+            latest_release,
+            entries: Self::parse_tree_entries(get(repo, &["tree"])),
+            readme,
+            readme_name,
+        })
+    }
+
+    /// 仓库目录或文件对象（`HEAD:src` 或 `HEAD:src/main.rs`）
+    pub fn repo_object(&self, owner: &str, name: &str, expr: &str) -> Result<RepoObject, String> {
+        let data = self.post(
+            Q_REPO_OBJECT,
+            json!({ "owner": owner, "name": name, "expr": expr }),
+        )?;
+        let Some(obj) = get(&data, &["repository", "object"]).filter(|x| !x.is_null()) else {
+            return Err(format!("找不到路径 {expr}"));
+        };
+        if gs(obj, &["__typename"]) == "Tree" {
+            Ok(RepoObject::Dir(Self::parse_tree_entries(Some(obj))))
+        } else {
+            let name = expr.rsplit('/').next().unwrap_or(expr).to_string();
+            let is_binary = get(obj, &["isBinary"]).and_then(|x| x.as_bool()).unwrap_or(false);
+            let text = get(obj, &["text"]).and_then(|x| x.as_str()).map(|s| s.to_string());
+            let size = gu(obj, &["byteSize"]);
+            Ok(RepoObject::File {
+                name,
+                text,
+                is_binary,
+                size,
+            })
+        }
+    }
+
+    /// 个人主页资料与置顶仓库
+    pub fn viewer_profile(&self) -> Result<UserProfile, String> {
+        let data = self.post(Q_VIEWER_PROFILE, json!({}))?;
+        let Some(v) = get(&data, &["viewer"]).filter(|x| !x.is_null()) else {
+            return Err("无法读取个人资料".to_string());
+        };
+        let pinned = get(v, &["pinnedItems", "nodes"])
+            .and_then(|x| x.as_array())
+            .map(|arr| arr.iter().filter_map(Self::parse_pinned_repo).collect())
+            .unwrap_or_default();
+        Ok(UserProfile {
+            login: gs(v, &["login"]),
+            name: gs(v, &["name"]),
+            bio: gs(v, &["bio"]),
+            company: gs(v, &["company"]),
+            location: gs(v, &["location"]),
+            website_url: gs(v, &["websiteUrl"]),
+            followers: gu(v, &["followers", "totalCount"]) as u32,
+            following: gu(v, &["following", "totalCount"]) as u32,
+            repo_count: gu(v, &["repositories", "totalCount"]) as u32,
+            pinned,
+        })
+    }
+
+    /// 个人 Star 仓库列表
+    pub fn viewer_stars(&self) -> Result<Vec<StarredRepo>, String> {
+        let data = self.post(Q_VIEWER_STARS, json!({}))?;
+        let nodes = get(&data, &["viewer", "starredRepositories", "nodes"])
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(nodes
+            .iter()
+            .map(|n| {
+                let lang = get(n, &["primaryLanguage"])
+                    .filter(|x| !x.is_null())
+                    .map(|l| (gs(l, &["name"]), gs(l, &["color"])));
+                StarredRepo {
+                    name_with_owner: gs(n, &["nameWithOwner"]),
+                    description: gs(n, &["description"]),
+                    stars: gu(n, &["stargazerCount"]) as u32,
+                    updated_at: gs(n, &["updatedAt"]),
+                    lang,
+                }
+            })
+            .filter(|r| !r.name_with_owner.is_empty())
+            .collect())
+    }
+
+    /// 个人 Gists
+    pub fn viewer_gists(&self) -> Result<Vec<GistItem>, String> {
+        let data = self.post(Q_VIEWER_GISTS, json!({}))?;
+        let nodes = get(&data, &["viewer", "gists", "nodes"])
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(nodes
+            .iter()
+            .map(|n| {
+                let files = get(n, &["files"])
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|f| GistFile {
+                                name: gs(f, &["name"]),
+                                size: gu(f, &["size"]),
+                                text: gs(f, &["text"]),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                GistItem {
+                    id: gs(n, &["name"]),
+                    description: gs(n, &["description"]),
+                    is_public: get(n, &["isPublic"]).and_then(|x| x.as_bool()).unwrap_or(true),
+                    updated_at: gs(n, &["updatedAt"]),
+                    files,
+                }
+            })
+            .collect())
+    }
+
+    /// 所属组织列表
+    pub fn viewer_orgs(&self) -> Result<Vec<OrgItem>, String> {
+        let data = self.post(Q_VIEWER_ORGS, json!({}))?;
+        let nodes = get(&data, &["viewer", "organizations", "nodes"])
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(nodes
+            .iter()
+            .map(|n| {
+                let repos = get(n, &["repositories", "nodes"])
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(Self::parse_pinned_repo).collect())
+                    .unwrap_or_default();
+                OrgItem {
+                    login: gs(n, &["login"]),
+                    name: gs(n, &["name"]),
+                    description: gs(n, &["description"]),
+                    repos,
+                }
+            })
+            .filter(|o| !o.login.is_empty())
+            .collect())
+    }
+
+    /// 更新当前 GitHub 账号个人资料（PATCH /user）
+    pub fn update_profile(
+        &self,
+        name: &str,
+        bio: &str,
+        company: &str,
+        location: &str,
+        blog: &str,
+    ) -> Result<(), String> {
+        self.agent
+            .patch("https://api.github.com/user")
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .send_json(json!({
+                "name": name,
+                "bio": bio,
+                "company": company,
+                "location": location,
+                "blog": blog,
+            }))
+            .map_err(|e| Self::rest_err("保存个人资料", e))?;
+        Ok(())
     }
 }

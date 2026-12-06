@@ -5,7 +5,7 @@
 //! - `items_cache`：按 `(repo, filter)` 缓存 issue/PR 列表与分页游标
 //! - `detail_cache`：按 `(repo, number)` 缓存已打开过的详情与评论
 
-use crate::model::{Detail, ItemsPayload, PrFile, Repo, Viewer};
+use crate::model::{Detail, ItemsPayload, PrFile, Repo, RepoHome, Viewer};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -49,6 +49,10 @@ enum WriteOp {
         v: String,
     },
     ClearTranslations,
+    RepoHomeOp {
+        repo: String,
+        home: RepoHome,
+    },
 }
 
 pub struct Store {
@@ -107,6 +111,11 @@ fn open_conn(path: &PathBuf) -> Option<Connection> {
          CREATE TABLE IF NOT EXISTS translations (
              k TEXT PRIMARY KEY,
              v TEXT NOT NULL,
+             updated_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS repo_home_cache (
+             repo TEXT PRIMARY KEY,
+             payload TEXT NOT NULL,
              updated_at INTEGER NOT NULL
          );",
     );
@@ -205,6 +214,15 @@ impl Store {
                     }
                     WriteOp::ClearTranslations => {
                         let _ = conn.execute("DELETE FROM translations", []);
+                    }
+                    WriteOp::RepoHomeOp { repo, home } => {
+                        if let Ok(json) = serde_json::to_string(&home) {
+                            let _ = conn.execute(
+                                "INSERT INTO repo_home_cache (repo, payload, updated_at) VALUES (?1, ?2, ?3)
+                                 ON CONFLICT(repo) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+                                params![repo.to_ascii_lowercase(), json, ts],
+                            );
+                        }
                     }
                 }
             }
@@ -350,5 +368,34 @@ impl Store {
         if let Some(tx) = &self.writer {
             let _ = tx.send(WriteOp::ClearTranslations);
         }
+    }
+
+    pub fn load_repo_home(&self, repo: &str) -> Option<RepoHome> {
+        let guard = self.reader.lock().ok()?;
+        let conn = guard.as_ref()?;
+        let json: String = conn
+            .query_row(
+                "SELECT payload FROM repo_home_cache WHERE repo = ?1",
+                params![repo.to_ascii_lowercase()],
+                |r| r.get(0),
+            )
+            .ok()?;
+        serde_json::from_str(&json).ok()
+    }
+
+    pub fn save_repo_home(&self, repo: String, home: RepoHome) {
+        if repo.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.writer {
+            let _ = tx.send(WriteOp::RepoHomeOp { repo, home });
+        }
+    }
+
+    pub fn db_size_bytes() -> u64 {
+        db_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(0)
     }
 }

@@ -20,15 +20,17 @@ pub enum PanelKind {
     Detail,
     Notifications,
     Search,
+    Profile,
 }
 
 impl PanelKind {
-    pub const ALL: [PanelKind; 5] = [
+    pub const ALL: [PanelKind; 6] = [
         PanelKind::Repos,
         PanelKind::Items,
         PanelKind::Detail,
         PanelKind::Notifications,
         PanelKind::Search,
+        PanelKind::Profile,
     ];
 
     pub fn title(self) -> &'static str {
@@ -38,6 +40,7 @@ impl PanelKind {
             PanelKind::Detail => "详情",
             PanelKind::Notifications => "通知",
             PanelKind::Search => "全局搜索",
+            PanelKind::Profile => "个人中心",
         }
     }
 }

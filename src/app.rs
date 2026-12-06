@@ -105,6 +105,37 @@ pub enum Msg {
         res: Result<String, String>,
         ms: u128,
     },
+    RepoHome {
+        repo: String,
+        res: Result<RepoHome, String>,
+        ms: u128,
+    },
+    RepoObj {
+        repo: String,
+        path: String,
+        res: Result<RepoObject, String>,
+    },
+    ProfileData(Result<UserProfile, String>),
+    StarsData(Result<Vec<StarredRepo>, String>),
+    GistsData(Result<Vec<GistItem>, String>),
+    OrgsData(Result<Vec<OrgItem>, String>),
+    ProfileSaved(Result<(), String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProfileTab {
+    Overview,
+    Stars,
+    Gists,
+    Orgs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Profile,
+    Appearance,
+    Translate,
+    Storage,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,6 +146,7 @@ enum DetailTab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
+    Code,
     Issues,
     PullRequests,
 }
@@ -149,6 +181,7 @@ pub struct App {
     workspace_save_name: String,
 
     translate_modal_open: bool,
+    settings_tab: SettingsTab,
     translator: Arc<crate::translate::Translator>,
     trans_tx: Sender<(String, crate::translate::TranslateConfig, String)>,
     trans_mem: HashMap<String, String>,
@@ -157,6 +190,37 @@ pub struct App {
     trans_test_output: Option<String>,
     trans_test_err: Option<String>,
     trans_test_loading: bool,
+
+    repo_home: Option<RepoHome>,
+    repo_home_repo: String,
+    repo_home_loading: bool,
+    repo_home_error: Option<String>,
+    code_path: String,
+    code_entries: Vec<TreeEntry>,
+    code_file: Option<(String, Option<String>, bool, u64)>,
+    code_loading: bool,
+
+    profile_tab: ProfileTab,
+    profile: Option<UserProfile>,
+    profile_loading: bool,
+    profile_error: Option<String>,
+    stars: Vec<StarredRepo>,
+    stars_filter: String,
+    stars_loading: bool,
+    gists: Vec<GistItem>,
+    gists_loading: bool,
+    selected_gist_file: Option<(String, String)>,
+    orgs: Vec<OrgItem>,
+    orgs_loading: bool,
+
+    edit_name: String,
+    edit_bio: String,
+    edit_company: String,
+    edit_location: String,
+    edit_blog: String,
+    profile_saving: bool,
+    profile_save_msg: Option<String>,
+    profile_save_err: Option<String>,
     repos: Vec<Repo>,
     repos_loading: bool,
     repos_error: Option<String>,
@@ -304,6 +368,16 @@ impl App {
             });
         }
 
+        if let Some(scale) = state.ui_scale {
+            ctx.set_zoom_factor(scale.clamp(0.85, 1.35));
+        }
+
+        let init_tab = match state.default_tab.as_deref() {
+            Some("issues") => Tab::Issues,
+            Some("prs") => Tab::PullRequests,
+            _ => Tab::Code,
+        };
+
         let mut app = Self {
             ctx,
             tx,
@@ -324,6 +398,7 @@ impl App {
             workspace_save_open: false,
             workspace_save_name: String::new(),
             translate_modal_open: false,
+            settings_tab: SettingsTab::Profile,
             translator,
             trans_tx,
             trans_mem: HashMap::new(),
@@ -332,12 +407,40 @@ impl App {
             trans_test_output: None,
             trans_test_err: None,
             trans_test_loading: false,
+            repo_home: None,
+            repo_home_repo: String::new(),
+            repo_home_loading: false,
+            repo_home_error: None,
+            code_path: String::new(),
+            code_entries: Vec::new(),
+            code_file: None,
+            code_loading: false,
+            profile_tab: ProfileTab::Overview,
+            profile: None,
+            profile_loading: false,
+            profile_error: None,
+            stars: Vec::new(),
+            stars_filter: String::new(),
+            stars_loading: false,
+            gists: Vec::new(),
+            gists_loading: false,
+            selected_gist_file: None,
+            orgs: Vec::new(),
+            orgs_loading: false,
+            edit_name: String::new(),
+            edit_bio: String::new(),
+            edit_company: String::new(),
+            edit_location: String::new(),
+            edit_blog: String::new(),
+            profile_saving: false,
+            profile_save_msg: None,
+            profile_save_err: None,
             repos: Vec::new(),
             repos_loading: true,
             repos_error: None,
             repo_filter: String::new(),
             selected_repo: None,
-            tab: Tab::Issues,
+            tab: init_tab,
             state_filter: StateFilter::Open,
             items: ItemsPayload::default(),
             items_loading: false,
@@ -456,6 +559,9 @@ impl App {
                 self.status = "已取得凭据，正在拉仓库列表…".to_string();
                 crate::timing::mark("token 已取得（界面收到）");
                 self.request_notifications();
+                if self.selected_repo.is_some() && self.tab == Tab::Code {
+                    self.request_repo_home();
+                }
             }
             Msg::Token(Err(e)) => {
                 self.repos_loading = false;
@@ -924,6 +1030,118 @@ impl App {
                     }
                 }
             }
+            Msg::RepoHome { repo, res, ms } => {
+                let cur = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                    .unwrap_or_default();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case(&repo) {
+                    return;
+                }
+                self.repo_home_loading = false;
+                match res {
+                    Ok(home) => {
+                        self.repo_home_error = None;
+                        if self.code_path.is_empty() && self.code_file.is_none() {
+                            self.code_entries = home.entries.clone();
+                        }
+                        self.repo_home = Some(home.clone());
+                        self.repo_home_repo = repo.clone();
+                        self.store.save_repo_home(repo, home);
+                        if self.tab == Tab::Code {
+                            self.last_ms = Some(ms);
+                        }
+                    }
+                    Err(e) => {
+                        self.repo_home_error = Some(e.clone());
+                        if self.repo_home.is_none() {
+                            self.status = e;
+                        }
+                    }
+                }
+            }
+            Msg::RepoObj { repo, path, res } => {
+                let cur = self
+                    .selected_repo
+                    .and_then(|i| self.repos.get(i))
+                    .map(|r| r.name_with_owner.clone())
+                    .unwrap_or_default();
+                if !cur.is_empty() && !cur.eq_ignore_ascii_case(&repo) {
+                    return;
+                }
+                self.code_loading = false;
+                match res {
+                    Ok(RepoObject::Dir(entries)) => {
+                        self.code_path = path;
+                        self.code_entries = entries;
+                        self.code_file = None;
+                    }
+                    Ok(RepoObject::File {
+                        name: _,
+                        text,
+                        is_binary,
+                        size,
+                    }) => {
+                        self.code_file = Some((path, text, is_binary, size));
+                    }
+                    Err(e) => {
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::ProfileData(res) => {
+                self.profile_loading = false;
+                match res {
+                    Ok(p) => {
+                        self.profile_error = None;
+                        self.edit_name = p.name.clone();
+                        self.edit_bio = p.bio.clone();
+                        self.edit_company = p.company.clone();
+                        self.edit_location = p.location.clone();
+                        self.edit_blog = p.website_url.clone();
+                        self.profile = Some(p);
+                    }
+                    Err(e) => {
+                        self.profile_error = Some(e);
+                    }
+                }
+            }
+            Msg::StarsData(res) => {
+                self.stars_loading = false;
+                match res {
+                    Ok(list) => self.stars = list,
+                    Err(e) => self.profile_error = Some(e),
+                }
+            }
+            Msg::GistsData(res) => {
+                self.gists_loading = false;
+                match res {
+                    Ok(list) => self.gists = list,
+                    Err(e) => self.profile_error = Some(e),
+                }
+            }
+            Msg::OrgsData(res) => {
+                self.orgs_loading = false;
+                match res {
+                    Ok(list) => self.orgs = list,
+                    Err(e) => self.profile_error = Some(e),
+                }
+            }
+            Msg::ProfileSaved(res) => {
+                self.profile_saving = false;
+                match res {
+                    Ok(()) => {
+                        self.profile_save_err = None;
+                        self.profile_save_msg = Some("个人资料已保存到 GitHub".to_string());
+                        self.request_profile();
+                    }
+                    Err(e) => {
+                        self.profile_save_msg = None;
+                        self.profile_save_err = Some(e);
+                    }
+                }
+            }
         }
     }
 
@@ -1012,6 +1230,7 @@ impl App {
                     .then(|| self.items.pr_cursor.clone())
                     .flatten(),
             ),
+            Tab::Code => return,
         };
         let Some(after) = cursor else {
             return;
@@ -1493,6 +1712,141 @@ impl App {
         self.status = "已清空本地翻译缓存".to_string();
     }
 
+    fn request_repo_home(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        self.repo_home_loading = true;
+        self.repo_home_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.repo_home(&owner, &name);
+            let _ = tx.send(Msg::RepoHome {
+                repo: full,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_repo_object(&mut self, path: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        let expr = if path.is_empty() {
+            "HEAD:".to_string()
+        } else {
+            format!("HEAD:{path}")
+        };
+        self.code_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.repo_object(&owner, &name, &expr);
+            let _ = tx.send(Msg::RepoObj {
+                repo: full,
+                path,
+                res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_profile(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.profile_loading = true;
+        self.profile_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.viewer_profile();
+            let _ = tx.send(Msg::ProfileData(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_stars(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.stars_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.viewer_stars();
+            let _ = tx.send(Msg::StarsData(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_gists(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.gists_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.viewer_gists();
+            let _ = tx.send(Msg::GistsData(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_orgs(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.orgs_loading = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.viewer_orgs();
+            let _ = tx.send(Msg::OrgsData(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_save_profile(&mut self) {
+        if self.profile_saving {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.profile_saving = true;
+        self.profile_save_msg = None;
+        self.profile_save_err = None;
+        let (n, b, c, l, bl) = (
+            self.edit_name.clone(),
+            self.edit_bio.clone(),
+            self.edit_company.clone(),
+            self.edit_location.clone(),
+            self.edit_blog.clone(),
+        );
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.update_profile(&n, &b, &c, &l, &bl);
+            let _ = tx.send(Msg::ProfileSaved(res));
+            ctx.request_repaint();
+        });
+    }
+
     /// `--repo owner/name`：选中指定仓库；不在列表里就临时插一条（用于截图自查公开仓库）
     fn force_select(&mut self, full: &str) -> usize {
         let lower = full.to_lowercase();
@@ -1533,6 +1887,21 @@ impl App {
         self.selected_item = None;
         self.detail = None;
         self.detail_error = None;
+        self.code_path.clear();
+        self.code_file = None;
+        self.repo_home_error = None;
+        if let Some(cached_home) = self.store.load_repo_home(&full) {
+            self.code_entries = cached_home.entries.clone();
+            self.repo_home = Some(cached_home);
+            self.repo_home_repo = full.clone();
+        } else {
+            self.repo_home = None;
+            self.code_entries.clear();
+            self.repo_home_repo.clear();
+        }
+        if self.tab == Tab::Code {
+            self.request_repo_home();
+        }
 
         // 启动预取已经覆盖这个仓库（同一筛选）就别重复发请求
         let prefetched =
@@ -1659,6 +2028,7 @@ impl App {
                 let kind_ok = match self.tab {
                     Tab::Issues => it.kind == ItemKind::Issue,
                     Tab::PullRequests => it.kind == ItemKind::PullRequest,
+                    Tab::Code => false,
                 };
                 if !kind_ok {
                     return false;
@@ -1850,7 +2220,12 @@ impl App {
             self.workspace_menu_open = false;
         }
         if want_open_translate {
-            self.translate_modal_open = !self.translate_modal_open;
+            if self.translate_modal_open && self.settings_tab == SettingsTab::Translate {
+                self.translate_modal_open = false;
+            } else {
+                self.translate_modal_open = true;
+                self.settings_tab = SettingsTab::Translate;
+            }
             self.profile_menu_open = false;
             self.workspace_menu_open = false;
         }
@@ -2015,9 +2390,21 @@ impl App {
                 ui.add_space(10.0);
                 if tab_button(
                     ui,
+                    Some(icons::code),
+                    "Code",
+                    None,
+                    self.tab == Tab::Code,
+                    t,
+                )
+                .clicked()
+                {
+                    want_tab = Some(Tab::Code);
+                }
+                if tab_button(
+                    ui,
                     Some(icons::issue_open),
                     "Issues",
-                    self.items.issue_total,
+                    Some(self.items.issue_total),
                     self.tab == Tab::Issues,
                     t,
                 )
@@ -2029,7 +2416,7 @@ impl App {
                     ui,
                     Some(icons::pr_open),
                     "Pull requests",
-                    self.items.pr_total,
+                    Some(self.items.pr_total),
                     self.tab == Tab::PullRequests,
                     t,
                 )
@@ -2042,6 +2429,20 @@ impl App {
             let xr = ui.available_rect_before_wrap().x_range();
             ui.painter()
                 .hline(xr, y, Stroke::new(1.0, t.border_default));
+
+            if let Some(tab) = want_tab {
+                self.tab = tab;
+                if tab == Tab::Code
+                    && (self.repo_home.is_none() || self.repo_home_repo.is_empty())
+                {
+                    self.request_repo_home();
+                }
+            }
+
+            if self.tab == Tab::Code {
+                self.repo_home_view(ui, t);
+                return;
+            }
 
             // 状态筛选 + 新建 Issue
             ui.add_space(10.0);
@@ -2158,6 +2559,7 @@ impl App {
                         .filter(|it| it.kind == ItemKind::PullRequest)
                         .count(),
                 ),
+                Tab::Code => (false, 0, 0),
             };
             let mut want_more = false;
             let footer_h = if has_next || self.items_loading_more { 48.0 } else { 0.0 };
@@ -2223,9 +2625,6 @@ impl App {
             }
         }
 
-        if let Some(tab) = want_tab {
-            self.tab = tab;
-        }
         if let Some(f) = want_filter {
             if self.state_filter != f {
                 self.state_filter = f;
@@ -2247,6 +2646,828 @@ impl App {
         }
         if let Some(n) = clicked_item {
             self.open_item(n);
+        }
+    }
+
+    fn repo_home_view(&mut self, ui: &mut Ui, t: &Theme) {
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)).cloned() else {
+            return;
+        };
+        let full = repo.name_with_owner.clone();
+
+        if self.repo_home.is_none() && !self.repo_home_loading {
+            if let Some(err) = self.repo_home_error.clone() {
+                let mut want_retry = false;
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(&err).font(prop(13.0)).color(t.danger));
+                    ui.add_space(8.0);
+                    if compact_button(ui, "重试", t, false).clicked() {
+                        want_retry = true;
+                    }
+                });
+                if want_retry {
+                    self.request_repo_home();
+                }
+                return;
+            }
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("正在加载项目首页…")
+                        .font(prop(13.0))
+                        .color(t.fg_muted),
+                );
+            });
+            return;
+        }
+
+        let Some(home) = self.repo_home.clone() else {
+            return;
+        };
+
+        let mut want_obj: Option<String> = None;
+        let mut want_back_root = false;
+        let mut want_back_dir = false;
+        let mut want_refresh_home = false;
+
+        let tr_desc = if self.state.translate.enabled
+            && self.state.translate.repo_desc
+            && !home.description.trim().is_empty()
+        {
+            self.lookup_or_queue_tr(&home.description)
+        } else {
+            None
+        };
+        let tr_readme = if self.state.translate.enabled && self.state.translate.item_body {
+            home.readme
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| self.lookup_or_queue_tr(s))
+        } else {
+            None
+        };
+        let bilingual = self.state.translate.bilingual;
+
+        ScrollArea::vertical()
+            .id_salt("repo_home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        // 1. 仓库概览卡片
+                        Frame::new()
+                            .fill(t.bg_muted)
+                            .stroke(Stroke::new(1.0, t.border_default))
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&full)
+                                                .font(bold(15.0))
+                                                .color(t.fg_default),
+                                        )
+                                        .selectable(true),
+                                    );
+                                    let vis = if repo.is_private { "私有" } else { "公开" };
+                                    ui.label(
+                                        RichText::new(format!("  [{vis}]"))
+                                            .font(prop(11.5))
+                                            .color(t.fg_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("  分支: {}", home.default_branch))
+                                            .font(mono(11.5))
+                                            .color(t.accent_fg),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if compact_button(ui, "复制 Clone 地址", t, false).clicked()
+                                        {
+                                            ui.ctx()
+                                                .copy_text(format!("https://github.com/{full}.git"));
+                                            self.status =
+                                                "已复制 HTTPS 克隆地址到剪贴板".to_string();
+                                        }
+                                        if compact_button(ui, "刷新", t, false).clicked() {
+                                            want_refresh_home = true;
+                                        }
+                                    });
+                                });
+
+                                if !home.description.trim().is_empty() {
+                                    ui.add_space(6.0);
+                                    let shown = match &tr_desc {
+                                        Some(tr) if bilingual => {
+                                            format!("{tr}\n{}", home.description)
+                                        }
+                                        Some(tr) => tr.clone(),
+                                        None => home.description.clone(),
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shown)
+                                                .font(prop(13.0))
+                                                .color(t.fg_default),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                }
+
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("★ {} Stars", home.stars))
+                                            .font(prop(12.0))
+                                            .color(t.fg_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("·  Forks {}", home.forks))
+                                            .font(prop(12.0))
+                                            .color(t.fg_muted),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("·  Watch {}", home.watchers))
+                                            .font(prop(12.0))
+                                            .color(t.fg_muted),
+                                    );
+                                    if !home.license.is_empty() {
+                                        ui.label(
+                                            RichText::new(format!("·  协议 {}", home.license))
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                        );
+                                    }
+                                    if let Some(rel) = &home.latest_release {
+                                        ui.label(
+                                            RichText::new(format!("·  Release {rel}"))
+                                                .font(mono(11.5))
+                                                .color(t.open),
+                                        );
+                                    }
+                                    if !home.homepage_url.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("·  {}", home.homepage_url))
+                                                    .font(prop(12.0))
+                                                    .color(t.accent_fg),
+                                            )
+                                            .selectable(true),
+                                        );
+                                    }
+                                });
+
+                                if !home.topics.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        for tp in &home.topics {
+                                            let pill = Label {
+                                                name: tp.clone(),
+                                                color: "1f6feb".to_string(),
+                                            };
+                                            let w = md::text_width(
+                                                ui.painter(),
+                                                &pill.name,
+                                                &prop(11.5),
+                                            ) + 14.0;
+                                            let (r, _) = ui.allocate_exact_size(
+                                                vec2(w, 20.0),
+                                                Sense::hover(),
+                                            );
+                                            draw_pill(&ui.painter_at(r), r.min, &pill, t);
+                                        }
+                                    });
+                                }
+                            });
+
+                        ui.add_space(12.0);
+
+                        // 2. 文件树浏览器 / 代码预览卡片
+                        Frame::new()
+                            .fill(t.bg_default)
+                            .stroke(Stroke::new(1.0, t.border_default))
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let crumb = if let Some((fp, _, _, _)) = &self.code_file {
+                                        format!("{} / {fp}", home.default_branch)
+                                    } else if self.code_path.is_empty() {
+                                        format!("{} /", home.default_branch)
+                                    } else {
+                                        format!("{} / {}", home.default_branch, self.code_path)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(crumb).font(mono(12.5)).color(t.fg_default),
+                                        )
+                                        .selectable(true),
+                                    );
+                                    if self.code_loading {
+                                        ui.add_space(6.0);
+                                        let (r, _) =
+                                            ui.allocate_exact_size(vec2(20.0, 16.0), Sense::hover());
+                                        icons::dots(&ui.painter_at(r), r.center(), 4.5, t.fg_muted);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if let Some((_, Some(txt), false, _)) = &self.code_file {
+                                            if compact_button(ui, "复制源码", t, false).clicked() {
+                                                ui.ctx().copy_text(txt.clone());
+                                                self.status = "已复制源码到剪贴板".to_string();
+                                            }
+                                            if compact_button(ui, "返回目录", t, false).clicked() {
+                                                want_back_dir = true;
+                                            }
+                                        } else if !self.code_path.is_empty() {
+                                            if compact_button(ui, "根目录", t, false).clicked() {
+                                                want_back_root = true;
+                                            }
+                                            if compact_button(ui, "上级目录", t, false).clicked() {
+                                                want_back_dir = true;
+                                            }
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(6.0);
+                                let y = ui.cursor().top();
+                                ui.painter().hline(
+                                    ui.available_rect_before_wrap().x_range(),
+                                    y,
+                                    Stroke::new(1.0, t.border_muted),
+                                );
+                                ui.add_space(6.0);
+
+                                if let Some((fpath, text_opt, is_bin, sz)) = &self.code_file {
+                                    if *is_bin {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "二进制文件（{sz} 字节），暂不支持文本预览"
+                                            ))
+                                            .font(prop(12.5))
+                                            .color(t.fg_muted),
+                                        );
+                                    } else if let Some(txt) = text_opt {
+                                        let ext = fpath.rsplit('.').next().unwrap_or("");
+                                        md::code_block(ui, txt, ext, t);
+                                    } else {
+                                        ui.label(
+                                            RichText::new("文件过大或无文本内容")
+                                                .font(prop(12.5))
+                                                .color(t.fg_muted),
+                                        );
+                                    }
+                                } else if self.code_entries.is_empty() {
+                                    ui.label(
+                                        RichText::new("（空目录）")
+                                            .font(prop(12.5))
+                                            .color(t.fg_muted),
+                                    );
+                                } else {
+                                    for ent in &self.code_entries {
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 28.0),
+                                            Sense::click(),
+                                        );
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                CornerRadius::same(4),
+                                                t.bg_muted,
+                                            );
+                                        }
+                                        let p = ui.painter_at(rect);
+                                        let prefix = if ent.is_dir { "[DIR]" } else { "     " };
+                                        let col = if ent.is_dir {
+                                            t.accent_fg
+                                        } else {
+                                            t.fg_default
+                                        };
+                                        p.text(
+                                            pos2(rect.left() + 8.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            prefix,
+                                            mono(11.0),
+                                            t.fg_muted,
+                                        );
+                                        p.text(
+                                            pos2(rect.left() + 52.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            &ent.name,
+                                            mono(12.5),
+                                            col,
+                                        );
+                                        if !ent.is_dir {
+                                            let sz_s = if ent.size >= 1024 {
+                                                format!("{:.1} KB", ent.size as f32 / 1024.0)
+                                            } else {
+                                                format!("{} B", ent.size)
+                                            };
+                                            p.text(
+                                                pos2(rect.right() - 10.0, rect.center().y),
+                                                Align2::RIGHT_CENTER,
+                                                sz_s,
+                                                mono(11.0),
+                                                t.fg_subtle,
+                                            );
+                                        }
+                                        if resp.clicked() {
+                                            let next_path = if self.code_path.is_empty() {
+                                                ent.name.clone()
+                                            } else {
+                                                format!("{}/{}", self.code_path, ent.name)
+                                            };
+                                            want_obj = Some(next_path);
+                                        }
+                                    }
+                                }
+                            });
+
+                        // 3. README 卡片
+                        if let Some(readme) = &home.readme {
+                            ui.add_space(12.0);
+                            Frame::new()
+                                .fill(t.bg_default)
+                                .stroke(Stroke::new(1.0, t.border_default))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(14, 12))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&home.readme_name)
+                                            .font(bold(13.5))
+                                            .color(t.fg_default),
+                                    );
+                                    ui.add_space(6.0);
+                                    let y = ui.cursor().top();
+                                    ui.painter().hline(
+                                        ui.available_rect_before_wrap().x_range(),
+                                        y,
+                                        Stroke::new(1.0, t.border_muted),
+                                    );
+                                    ui.add_space(10.0);
+                                    if let Some(tr) = &tr_readme {
+                                        md::render(ui, tr, t);
+                                        if bilingual {
+                                            ui.add_space(8.0);
+                                            ui.collapsing("查看 README 原文", |ui| {
+                                                md::render(ui, readme, t);
+                                            });
+                                        }
+                                    } else {
+                                        md::render(ui, readme, t);
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if want_refresh_home {
+            self.request_repo_home();
+        }
+        if want_back_root {
+            self.code_path.clear();
+            self.code_file = None;
+            self.code_entries = home.entries;
+        } else if want_back_dir {
+            if self.code_file.is_some() {
+                self.code_file = None;
+            } else if let Some(pos) = self.code_path.rfind('/') {
+                let parent = self.code_path[..pos].to_string();
+                self.request_repo_object(parent);
+            } else {
+                self.code_path.clear();
+                self.code_entries = home.entries;
+            }
+        } else if let Some(p) = want_obj {
+            self.request_repo_object(p);
+        }
+    }
+
+    fn profile_panel(&mut self, ui: &mut Ui, t: &Theme) {
+        let mut want_tab: Option<ProfileTab> = None;
+        let mut want_refresh = false;
+        let mut open_repo: Option<String> = None;
+        let mut open_edit_settings = false;
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (label, tb) in [
+                        ("主页", ProfileTab::Overview),
+                        ("Stars", ProfileTab::Stars),
+                        ("Gists", ProfileTab::Gists),
+                        ("组织", ProfileTab::Orgs),
+                    ] {
+                        if chip_button(ui, label, self.profile_tab == tb, t).clicked() {
+                            want_tab = Some(tb);
+                        }
+                    }
+                    if compact_button(ui, "刷新", t, false).clicked() {
+                        want_refresh = true;
+                    }
+                    if self.profile_loading
+                        || self.stars_loading
+                        || self.gists_loading
+                        || self.orgs_loading
+                    {
+                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::hover());
+                        icons::dots(&ui.painter_at(r), r.center(), 4.5, t.fg_muted);
+                    }
+                });
+            });
+
+        let y = ui.cursor().top();
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            y,
+            Stroke::new(1.0, t.border_default),
+        );
+
+        if let Some(err) = &self.profile_error {
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(err).font(prop(12.5)).color(t.danger));
+                });
+        }
+
+        ScrollArea::vertical()
+            .id_salt("profile_panel_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| match self.profile_tab {
+                        ProfileTab::Overview => {
+                            let Some(p) = self.profile.clone() else {
+                                ui.label(
+                                    RichText::new("正在加载个人主页…")
+                                        .font(prop(13.0))
+                                        .color(t.fg_muted),
+                                );
+                                return;
+                            };
+                            ui.horizontal(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+                                if let Some(tex) = &self.avatar_tex {
+                                    egui::Image::new((tex.id(), vec2(56.0, 56.0)))
+                                        .corner_radius(CornerRadius::same(28))
+                                        .paint_at(ui, r);
+                                } else {
+                                    avatar(&ui.painter_at(r), r.center(), 28.0, &p.login, t);
+                                }
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    let title = if p.name.is_empty() {
+                                        p.login.clone()
+                                    } else {
+                                        format!("{} (@{})", p.name, p.login)
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(title).font(bold(16.0)).color(t.fg_default),
+                                        )
+                                        .selectable(true),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "粉丝 {} · 关注 {} · 仓库 {}",
+                                            p.followers, p.following, p.repo_count
+                                        ))
+                                        .font(prop(12.0))
+                                        .color(t.fg_muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    if compact_button(ui, "编辑个人资料", t, false).clicked() {
+                                        open_edit_settings = true;
+                                    }
+                                });
+                            });
+                            if !p.bio.is_empty() {
+                                ui.add_space(8.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&p.bio).font(prop(13.0)).color(t.fg_default),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            }
+                            let mut metas = Vec::new();
+                            if !p.company.is_empty() {
+                                metas.push(format!("公司: {}", p.company));
+                            }
+                            if !p.location.is_empty() {
+                                metas.push(format!("地点: {}", p.location));
+                            }
+                            if !p.website_url.is_empty() {
+                                metas.push(format!("网站: {}", p.website_url));
+                            }
+                            if !metas.is_empty() {
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(metas.join("  ·  "))
+                                            .font(prop(12.0))
+                                            .color(t.fg_muted),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            }
+
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new("置顶仓库")
+                                    .font(bold(13.5))
+                                    .color(t.fg_default),
+                            );
+                            ui.add_space(6.0);
+                            if p.pinned.is_empty() {
+                                ui.label(
+                                    RichText::new("（暂无置顶仓库）")
+                                        .font(prop(12.5))
+                                        .color(t.fg_muted),
+                                );
+                            } else {
+                                for pr in &p.pinned {
+                                    Frame::new()
+                                        .fill(t.bg_muted)
+                                        .stroke(Stroke::new(1.0, t.border_default))
+                                        .corner_radius(6)
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&pr.name_with_owner)
+                                                                .font(bold(13.0))
+                                                                .color(t.accent_fg),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_repo = Some(pr.name_with_owner.clone());
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(format!("★ {}", pr.stars))
+                                                                .font(prop(12.0))
+                                                                .color(t.fg_muted),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            if !pr.description.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&pr.description)
+                                                            .font(prop(12.0))
+                                                            .color(t.fg_muted),
+                                                    )
+                                                    .selectable(true)
+                                                    .wrap(),
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        }
+                        ProfileTab::Stars => {
+                            ui.add(
+                                TextEdit::singleline(&mut self.stars_filter)
+                                    .hint_text("筛选 Star 仓库…")
+                                    .desired_width(240.0),
+                            );
+                            ui.add_space(8.0);
+                            if self.stars.is_empty() && !self.stars_loading {
+                                ui.label(
+                                    RichText::new("暂无 Star 仓库")
+                                        .font(prop(13.0))
+                                        .color(t.fg_muted),
+                                );
+                            }
+                            let q = self.stars_filter.trim().to_lowercase();
+                            for st in &self.stars {
+                                if !q.is_empty()
+                                    && !st.name_with_owner.to_lowercase().contains(&q)
+                                    && !st.description.to_lowercase().contains(&q)
+                                {
+                                    continue;
+                                }
+                                Frame::new()
+                                    .fill(t.bg_muted)
+                                    .stroke(Stroke::new(1.0, t.border_muted))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::Label::new(
+                                                        RichText::new(&st.name_with_owner)
+                                                            .font(bold(13.0))
+                                                            .color(t.accent_fg),
+                                                    )
+                                                    .sense(Sense::click()),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_repo = Some(st.name_with_owner.clone());
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("★ {}", st.stars))
+                                                            .font(prop(12.0))
+                                                            .color(t.fg_muted),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        if !st.description.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&st.description)
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+                        ProfileTab::Gists => {
+                            if self.gists.is_empty() && !self.gists_loading {
+                                ui.label(
+                                    RichText::new("暂无 Gist")
+                                        .font(prop(13.0))
+                                        .color(t.fg_muted),
+                                );
+                            }
+                            for g in &self.gists {
+                                Frame::new()
+                                    .fill(t.bg_muted)
+                                    .stroke(Stroke::new(1.0, t.border_default))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        let vis = if g.is_public { "公开" } else { "私密" };
+                                        let title = if g.description.trim().is_empty() {
+                                            format!(
+                                                "{} ({vis})",
+                                                g.files
+                                                    .first()
+                                                    .map(|f| f.name.as_str())
+                                                    .unwrap_or(&g.id)
+                                            )
+                                        } else {
+                                            format!("{} ({vis})", g.description)
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .font(bold(13.0))
+                                                    .color(t.fg_default),
+                                            )
+                                            .selectable(true)
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        for gf in &g.files {
+                                            let is_sel = self
+                                                .selected_gist_file
+                                                .as_ref()
+                                                .map(|(id, fnm)| id == &g.id && fnm == &gf.name)
+                                                .unwrap_or(false);
+                                            if chip_button(ui, &gf.name, is_sel, t).clicked() {
+                                                if is_sel {
+                                                    self.selected_gist_file = None;
+                                                } else {
+                                                    self.selected_gist_file =
+                                                        Some((g.id.clone(), gf.name.clone()));
+                                                }
+                                            }
+                                            if is_sel {
+                                                ui.add_space(4.0);
+                                                let ext =
+                                                    gf.name.rsplit('.').next().unwrap_or("");
+                                                md::code_block(ui, &gf.text, ext, t);
+                                            }
+                                        }
+                                    });
+                                ui.add_space(8.0);
+                            }
+                        }
+                        ProfileTab::Orgs => {
+                            if self.orgs.is_empty() && !self.orgs_loading {
+                                ui.label(
+                                    RichText::new("暂无所属组织")
+                                        .font(prop(13.0))
+                                        .color(t.fg_muted),
+                                );
+                            }
+                            for o in &self.orgs {
+                                Frame::new()
+                                    .fill(t.bg_muted)
+                                    .stroke(Stroke::new(1.0, t.border_default))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        let title = if o.name.is_empty() {
+                                            o.login.clone()
+                                        } else {
+                                            format!("{} (@{})", o.name, o.login)
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(title)
+                                                    .font(bold(13.5))
+                                                    .color(t.fg_default),
+                                            )
+                                            .selectable(true),
+                                        );
+                                        if !o.description.is_empty() {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&o.description)
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                        }
+                                        for r in &o.repos {
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(&r.name_with_owner)
+                                                                .font(prop(12.5))
+                                                                .color(t.accent_fg),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_repo = Some(r.name_with_owner.clone());
+                                                }
+                                                ui.label(
+                                                    RichText::new(format!("★ {}", r.stars))
+                                                        .font(prop(11.5))
+                                                        .color(t.fg_muted),
+                                                );
+                                            });
+                                        }
+                                    });
+                                ui.add_space(8.0);
+                            }
+                        }
+                    });
+            });
+
+        if let Some(tb) = want_tab {
+            self.profile_tab = tb;
+            match tb {
+                ProfileTab::Overview if self.profile.is_none() => self.request_profile(),
+                ProfileTab::Stars if self.stars.is_empty() => self.request_stars(),
+                ProfileTab::Gists if self.gists.is_empty() => self.request_gists(),
+                ProfileTab::Orgs if self.orgs.is_empty() => self.request_orgs(),
+                _ => {}
+            }
+        }
+        if want_refresh {
+            match self.profile_tab {
+                ProfileTab::Overview => self.request_profile(),
+                ProfileTab::Stars => self.request_stars(),
+                ProfileTab::Gists => self.request_gists(),
+                ProfileTab::Orgs => self.request_orgs(),
+            }
+        }
+        if let Some(full) = open_repo {
+            self.open_external_repo(&full);
+        }
+        if open_edit_settings {
+            self.translate_modal_open = true;
+            self.settings_tab = SettingsTab::Profile;
+            if self.profile.is_none() && !self.profile_loading {
+                self.request_profile();
+            }
         }
     }
 
@@ -3439,9 +4660,9 @@ impl App {
         };
 
         let mut close_menu = false;
-        let mut open_url: Option<String> = None;
+        let mut want_profile_tab: Option<ProfileTab> = None;
         let mut want_repo_view = false;
-        let mut want_translate_modal = false;
+        let mut want_settings_tab: Option<SettingsTab> = None;
         let mut want_toggle_theme = false;
         let mut want_refresh = false;
 
@@ -3511,7 +4732,7 @@ impl App {
                         sep(ui);
                         if !self.login.is_empty() {
                             if menu_item(ui, icons::person, "个人资料") {
-                                open_url = Some(format!("https://github.com/{}", self.login));
+                                want_profile_tab = Some(ProfileTab::Overview);
                                 close_menu = true;
                             }
                             if menu_item(ui, icons::repo, "存储库") {
@@ -3519,24 +4740,21 @@ impl App {
                                 close_menu = true;
                             }
                             if menu_item(ui, icons::star, "星星 (Stars)") {
-                                open_url =
-                                    Some(format!("https://github.com/{}?tab=stars", self.login));
+                                want_profile_tab = Some(ProfileTab::Stars);
                                 close_menu = true;
                             }
                             if menu_item(ui, icons::code, "Gists") {
-                                open_url = Some(format!("https://gist.github.com/{}", self.login));
+                                want_profile_tab = Some(ProfileTab::Gists);
                                 close_menu = true;
                             }
                             if menu_item(ui, icons::org, "组织") {
-                                open_url = Some(
-                                    "https://github.com/settings/organizations".to_string(),
-                                );
+                                want_profile_tab = Some(ProfileTab::Orgs);
                                 close_menu = true;
                             }
                             sep(ui);
                         }
                         if menu_item(ui, icons::globe, "全局翻译设置…") {
-                            want_translate_modal = true;
+                            want_settings_tab = Some(SettingsTab::Translate);
                             close_menu = true;
                         }
                         let (theme_icon, theme_txt) = match t.mode {
@@ -3552,8 +4770,8 @@ impl App {
                             close_menu = true;
                         }
                         sep(ui);
-                        if menu_item(ui, icons::gear, "GitHub 网页设置") {
-                            open_url = Some("https://github.com/settings/profile".to_string());
+                        if menu_item(ui, icons::gear, "设置") {
+                            want_settings_tab = Some(SettingsTab::Profile);
                             close_menu = true;
                         }
                     });
@@ -3574,8 +4792,20 @@ impl App {
         if close_menu {
             self.profile_menu_open = false;
         }
-        if let Some(u) = open_url {
-            ctx.open_url(egui::OpenUrl::new_tab(u));
+        if let Some(tb) = want_profile_tab {
+            self.profile_tab = tb;
+            self.state
+                .layout
+                .current_root_mut()
+                .ensure_panel_focused(crate::dock::PanelKind::Profile);
+            crate::state::save(&self.state);
+            match tb {
+                ProfileTab::Overview if self.profile.is_none() => self.request_profile(),
+                ProfileTab::Stars if self.stars.is_empty() => self.request_stars(),
+                ProfileTab::Gists if self.gists.is_empty() => self.request_gists(),
+                ProfileTab::Orgs if self.orgs.is_empty() => self.request_orgs(),
+                _ => {}
+            }
         }
         if want_repo_view {
             self.state
@@ -3588,8 +4818,12 @@ impl App {
                 .ensure_panel_focused(crate::dock::PanelKind::Items);
             crate::state::save(&self.state);
         }
-        if want_translate_modal {
+        if let Some(st) = want_settings_tab {
+            self.settings_tab = st;
             self.translate_modal_open = true;
+            if st == SettingsTab::Profile && self.profile.is_none() && !self.profile_loading {
+                self.request_profile();
+            }
         }
         if want_toggle_theme {
             self.toggle_theme();
@@ -3608,6 +4842,10 @@ impl App {
         let mut want_test = false;
         let mut want_clear = false;
         let mut want_close = false;
+        let mut want_save_profile = false;
+        let mut want_toggle_theme = false;
+        let mut want_reset_ws = false;
+        let mut next_scale: Option<f32> = None;
 
         let win_frame = Frame::new()
             .fill(t.bg_overlay)
@@ -3615,234 +4853,588 @@ impl App {
             .corner_radius(10)
             .inner_margin(Margin::symmetric(20, 16));
 
-        egui::Window::new("全局内容翻译设置")
+        egui::Window::new("设置")
             .collapsible(false)
             .resizable(false)
             .frame(win_frame)
-            .fixed_size(vec2(500.0, 0.0))
+            .fixed_size(vec2(680.0, 490.0))
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.set_width(460.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("仅翻译 GitHub 仓库、Issue、PR、评论内容；本软件 UI 文本保持原样。")
-                            .font(prop(12.0))
-                            .color(t.fg_muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(10.0);
-
-                if ui
-                    .checkbox(&mut self.state.translate.enabled, "启用全局内容翻译")
-                    .changed()
-                {
-                    changed = true;
-                }
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
+                ui.set_width(640.0);
+                ui.set_height(450.0);
+                ui.horizontal_top(|ui| {
+                    // 左侧导航栏（复刻 GitHub Settings 排版）
                     ui.allocate_ui_with_layout(
-                        vec2(72.0, 28.0),
-                        Layout::left_to_right(Align::Center),
+                        vec2(150.0, 405.0),
+                        Layout::top_down(Align::Min),
                         |ui| {
-                            ui.label(
-                                RichText::new("翻译引擎").font(prop(12.5)).color(t.fg_muted),
-                            );
-                        },
-                    );
-                    if chip_button(
-                        ui,
-                        "Google 翻译（免 Key）",
-                        self.state.translate.provider == crate::translate::Provider::Google,
-                        t,
-                    )
-                    .clicked()
-                    {
-                        self.state.translate.provider = crate::translate::Provider::Google;
-                        changed = true;
-                    }
-                    if chip_button(
-                        ui,
-                        "微软翻译（Edge / Azure）",
-                        self.state.translate.provider == crate::translate::Provider::Microsoft,
-                        t,
-                    )
-                    .clicked()
-                    {
-                        self.state.translate.provider = crate::translate::Provider::Microsoft;
-                        changed = true;
-                    }
-                });
-                ui.add_space(8.0);
-
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(72.0, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new("目标语言").font(prop(12.5)).color(t.fg_muted),
-                            );
-                        },
-                    );
-                    for (label, code) in [
-                        ("简体中文", "zh-CN"),
-                        ("繁體中文", "zh-TW"),
-                        ("English", "en"),
-                        ("日本語", "ja"),
-                    ] {
-                        if chip_button(ui, label, self.state.translate.target_lang == code, t)
-                            .clicked()
-                        {
-                            self.state.translate.target_lang = code.to_string();
-                            self.trans_mem.clear();
-                            self.trans_pending.clear();
-                            changed = true;
-                        }
-                    }
-                });
-                ui.add_space(12.0);
-
-                ui.label(RichText::new("翻译范围过滤").font(bold(12.5)).color(t.fg_default));
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    if ui
-                        .checkbox(&mut self.state.translate.repo_name, "项目名称")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut self.state.translate.repo_desc, "项目说明")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut self.state.translate.item_title, "Issue / PR 标题")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .checkbox(&mut self.state.translate.item_body, "正文与评论")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-                ui.add_space(4.0);
-                if ui
-                    .checkbox(&mut self.state.translate.bilingual, "双语对照显示（保留原文）")
-                    .changed()
-                {
-                    changed = true;
-                }
-
-                if self.state.translate.provider == crate::translate::Provider::Microsoft {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("微软 API Key（可选，留空则自动使用免 Key Edge 通道）")
-                            .font(prop(11.5))
-                            .color(t.fg_muted),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.state.translate.azure_key)
-                                    .password(true)
-                                    .hint_text("Azure Translator Key（可留空）")
-                                    .desired_width(280.0),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .add(
-                                TextEdit::singleline(&mut self.state.translate.azure_region)
-                                    .hint_text("Region，如 eastasia")
-                                    .desired_width(168.0),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                    });
-                }
-
-                ui.add_space(12.0);
-                Frame::new()
-                    .fill(t.bg_muted)
-                    .stroke(Stroke::new(1.0, t.border_default))
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let input_w = (ui.available_width() - 90.0).max(180.0);
-                            ui.add(
-                                TextEdit::singleline(&mut self.trans_test_input)
-                                    .desired_width(input_w),
-                            );
-                            let test_lbl = if self.trans_test_loading {
-                                "测试中…"
-                            } else {
-                                "测试翻译"
+                            let nav_item = |ui: &mut Ui,
+                                            icon: IconFn,
+                                            label: &str,
+                                            active: bool|
+                             -> bool {
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    vec2(146.0, 32.0),
+                                    Sense::click(),
+                                );
+                                let p = ui.painter_at(rect);
+                                if active {
+                                    p.rect_filled(rect, CornerRadius::same(6), t.accent_muted);
+                                    p.rect_filled(
+                                        Rect::from_min_size(
+                                            pos2(rect.left(), rect.top() + 6.0),
+                                            vec2(3.0, rect.height() - 12.0),
+                                        ),
+                                        1.5,
+                                        t.accent_emphasis,
+                                    );
+                                } else if resp.hovered() {
+                                    p.rect_filled(rect, CornerRadius::same(6), t.bg_muted);
+                                }
+                                icon(
+                                    &p,
+                                    pos2(rect.left() + 16.0, rect.center().y),
+                                    6.5,
+                                    if active { t.fg_default } else { t.fg_muted },
+                                );
+                                p.text(
+                                    pos2(rect.left() + 32.0, rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    if active { bold(12.5) } else { prop(12.5) },
+                                    if active { t.fg_default } else { t.fg_muted },
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                resp.clicked()
                             };
-                            if compact_button(ui, test_lbl, t, true).clicked()
-                                && !self.trans_test_loading
-                            {
-                                want_test = true;
-                            }
-                        });
-                        if let Some(out) = &self.trans_test_output {
-                            ui.add_space(6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(out).font(prop(12.0)).color(t.success),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        if let Some(err) = &self.trans_test_err {
-                            ui.add_space(6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(err).font(prop(12.0)).color(t.danger),
-                                )
-                                .wrap(),
-                            );
-                        }
-                    });
 
-                ui.add_space(14.0);
-                let y = ui.cursor().top();
-                let xr = ui.available_rect_before_wrap().x_range();
-                ui.painter().hline(xr, y, Stroke::new(1.0, t.border_muted));
+                            if nav_item(
+                                ui,
+                                icons::person,
+                                "个人资料",
+                                self.settings_tab == SettingsTab::Profile,
+                            ) {
+                                self.settings_tab = SettingsTab::Profile;
+                                if self.profile.is_none() && !self.profile_loading {
+                                    self.request_profile();
+                                }
+                            }
+                            if nav_item(
+                                ui,
+                                icons::sun,
+                                "外观与排版",
+                                self.settings_tab == SettingsTab::Appearance,
+                            ) {
+                                self.settings_tab = SettingsTab::Appearance;
+                            }
+                            if nav_item(
+                                ui,
+                                icons::globe,
+                                "全局翻译",
+                                self.settings_tab == SettingsTab::Translate,
+                            ) {
+                                self.settings_tab = SettingsTab::Translate;
+                            }
+                            if nav_item(
+                                ui,
+                                icons::gear,
+                                "缓存与工作区",
+                                self.settings_tab == SettingsTab::Storage,
+                            ) {
+                                self.settings_tab = SettingsTab::Storage;
+                            }
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    let sep_x = ui.cursor().left();
+                    let sep_top = ui.cursor().top();
+                    ui.painter().vline(
+                        sep_x,
+                        egui::Rangef::new(sep_top, sep_top + 405.0),
+                        Stroke::new(1.0, t.border_muted),
+                    );
+                    ui.add_space(14.0);
+
+                    // 右侧内容区
+                    ui.allocate_ui_with_layout(
+                        vec2(466.0, 405.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ScrollArea::vertical()
+                                .id_salt("settings_body_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| match self.settings_tab {
+                                    SettingsTab::Profile => {
+                                        ui.label(
+                                            RichText::new("公开个人资料")
+                                                .font(bold(15.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("修改后点击「保存资料」同步到 GitHub 账号。")
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                        );
+                                        ui.add_space(10.0);
+
+                                        let field = |ui: &mut Ui, label: &str, val: &mut String, multi: bool| {
+                                            ui.label(
+                                                RichText::new(label)
+                                                    .font(bold(12.0))
+                                                    .color(t.fg_default),
+                                            );
+                                            ui.add_space(3.0);
+                                            if multi {
+                                                ui.add(
+                                                    TextEdit::multiline(val)
+                                                        .desired_rows(3)
+                                                        .desired_width(440.0),
+                                                );
+                                            } else {
+                                                ui.add(
+                                                    TextEdit::singleline(val)
+                                                        .desired_width(440.0),
+                                                );
+                                            }
+                                            ui.add_space(8.0);
+                                        };
+                                        field(ui, "显示名称 (Name)", &mut self.edit_name, false);
+                                        field(ui, "个人简介 (Bio)", &mut self.edit_bio, true);
+                                        field(ui, "公司 / 组织 (Company)", &mut self.edit_company, false);
+                                        field(ui, "所在地 (Location)", &mut self.edit_location, false);
+                                        field(ui, "个人网站 (URL)", &mut self.edit_blog, false);
+
+                                        if let Some(msg) = &self.profile_save_msg {
+                                            ui.label(
+                                                RichText::new(msg).font(prop(12.0)).color(t.success),
+                                            );
+                                            ui.add_space(4.0);
+                                        }
+                                        if let Some(err) = &self.profile_save_err {
+                                            ui.label(
+                                                RichText::new(err).font(prop(12.0)).color(t.danger),
+                                            );
+                                            ui.add_space(4.0);
+                                        }
+                                        let btn_lbl = if self.profile_saving {
+                                            "保存中…"
+                                        } else {
+                                            "保存资料"
+                                        };
+                                        if primer_button(ui, btn_lbl, t, !self.profile_saving)
+                                            .clicked()
+                                            && !self.profile_saving
+                                        {
+                                            want_save_profile = true;
+                                        }
+                                    }
+                                    SettingsTab::Appearance => {
+                                        ui.label(
+                                            RichText::new("外观与排版")
+                                                .font(bold(15.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.label(
+                                            RichText::new("主题配色")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if chip_button(ui, "深色 Dark", t.mode == Mode::Dark, t)
+                                                .clicked()
+                                                && t.mode != Mode::Dark
+                                            {
+                                                want_toggle_theme = true;
+                                            }
+                                            if chip_button(ui, "浅色 Light", t.mode == Mode::Light, t)
+                                                .clicked()
+                                                && t.mode != Mode::Light
+                                            {
+                                                want_toggle_theme = true;
+                                            }
+                                        });
+                                        ui.add_space(14.0);
+
+                                        ui.label(
+                                            RichText::new("界面缩放比例")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(6.0);
+                                        let cur_scale = self.state.ui_scale.unwrap_or(1.0);
+                                        ui.horizontal(|ui| {
+                                            for (lbl, val) in [
+                                                ("90%", 0.9_f32),
+                                                ("100%", 1.0_f32),
+                                                ("110%", 1.1_f32),
+                                                ("120%", 1.2_f32),
+                                            ] {
+                                                if chip_button(
+                                                    ui,
+                                                    lbl,
+                                                    (cur_scale - val).abs() < 0.02,
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    next_scale = Some(val);
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(14.0);
+
+                                        ui.label(
+                                            RichText::new("打开仓库时默认标签页")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(6.0);
+                                        let cur_def = self
+                                            .state
+                                            .default_tab
+                                            .clone()
+                                            .unwrap_or_else(|| "code".to_string());
+                                        ui.horizontal(|ui| {
+                                            for (lbl, code) in [
+                                                ("项目首页 (Code)", "code"),
+                                                ("Issues", "issues"),
+                                                ("Pull requests", "prs"),
+                                            ] {
+                                                if chip_button(ui, lbl, cur_def == code, t).clicked()
+                                                {
+                                                    self.state.default_tab = Some(code.to_string());
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    SettingsTab::Translate => {
+                                        ui.label(
+                                            RichText::new("全局内容翻译")
+                                                .font(bold(15.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    "仅翻译 GitHub 仓库、Issue、PR、README 与评论内容；本软件 UI 文本保持原样。",
+                                                )
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(10.0);
+
+                                        if ui
+                                            .checkbox(
+                                                &mut self.state.translate.enabled,
+                                                "启用全局内容翻译",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        ui.add_space(8.0);
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("引擎：")
+                                                    .font(prop(12.5))
+                                                    .color(t.fg_muted),
+                                            );
+                                            if chip_button(
+                                                ui,
+                                                "Google 翻译",
+                                                self.state.translate.provider
+                                                    == crate::translate::Provider::Google,
+                                                t,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.state.translate.provider =
+                                                    crate::translate::Provider::Google;
+                                                changed = true;
+                                            }
+                                            if chip_button(
+                                                ui,
+                                                "微软翻译",
+                                                self.state.translate.provider
+                                                    == crate::translate::Provider::Microsoft,
+                                                t,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.state.translate.provider =
+                                                    crate::translate::Provider::Microsoft;
+                                                changed = true;
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("语言：")
+                                                    .font(prop(12.5))
+                                                    .color(t.fg_muted),
+                                            );
+                                            for (label, code) in [
+                                                ("简体中文", "zh-CN"),
+                                                ("繁體中文", "zh-TW"),
+                                                ("English", "en"),
+                                                ("日本語", "ja"),
+                                            ] {
+                                                if chip_button(
+                                                    ui,
+                                                    label,
+                                                    self.state.translate.target_lang == code,
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.state.translate.target_lang =
+                                                        code.to_string();
+                                                    self.trans_mem.clear();
+                                                    self.trans_pending.clear();
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(10.0);
+
+                                        ui.label(
+                                            RichText::new("翻译范围过滤")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 12.0;
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.state.translate.repo_name,
+                                                    "项目名称",
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.state.translate.repo_desc,
+                                                    "项目说明",
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.state.translate.item_title,
+                                                    "Issue / PR 标题",
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if ui
+                                                .checkbox(
+                                                    &mut self.state.translate.item_body,
+                                                    "正文 / README / 评论",
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                        });
+                                        if ui
+                                            .checkbox(
+                                                &mut self.state.translate.bilingual,
+                                                "双语对照显示（保留原文）",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+
+                                        if self.state.translate.provider
+                                            == crate::translate::Provider::Microsoft
+                                        {
+                                            ui.add_space(8.0);
+                                            ui.label(
+                                                RichText::new(
+                                                    "微软 API Key（可选，留空自动用免 Key Edge 通道）",
+                                                )
+                                                .font(prop(11.5))
+                                                .color(t.fg_muted),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add(
+                                                        TextEdit::singleline(
+                                                            &mut self.state.translate.azure_key,
+                                                        )
+                                                        .password(true)
+                                                        .hint_text("Azure Key（可留空）")
+                                                        .desired_width(240.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                                if ui
+                                                    .add(
+                                                        TextEdit::singleline(
+                                                            &mut self.state.translate.azure_region,
+                                                        )
+                                                        .hint_text("Region")
+                                                        .desired_width(120.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            });
+                                        }
+
+                                        ui.add_space(10.0);
+                                        Frame::new()
+                                            .fill(t.bg_muted)
+                                            .stroke(Stroke::new(1.0, t.border_default))
+                                            .corner_radius(8)
+                                            .inner_margin(Margin::symmetric(10, 8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let input_w =
+                                                        (ui.available_width() - 90.0).max(160.0);
+                                                    ui.add(
+                                                        TextEdit::singleline(
+                                                            &mut self.trans_test_input,
+                                                        )
+                                                        .desired_width(input_w),
+                                                    );
+                                                    let test_lbl = if self.trans_test_loading {
+                                                        "测试中…"
+                                                    } else {
+                                                        "测试翻译"
+                                                    };
+                                                    if compact_button(ui, test_lbl, t, true)
+                                                        .clicked()
+                                                        && !self.trans_test_loading
+                                                    {
+                                                        want_test = true;
+                                                    }
+                                                });
+                                                if let Some(out) = &self.trans_test_output {
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(out)
+                                                                .font(prop(12.0))
+                                                                .color(t.success),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if let Some(err) = &self.trans_test_err {
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(err)
+                                                                .font(prop(12.0))
+                                                                .color(t.danger),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            });
+                                    }
+                                    SettingsTab::Storage => {
+                                        ui.label(
+                                            RichText::new("缓存与工作区")
+                                                .font(bold(15.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(10.0);
+                                        let db_mb = crate::cache::Store::db_size_bytes() as f32
+                                            / (1024.0 * 1024.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "当前账号：{}\n本地 SQLite 缓存体积：{db_mb:.2} MB",
+                                                if self.login.is_empty() {
+                                                    "未登录"
+                                                } else {
+                                                    &self.login
+                                                }
+                                            ))
+                                            .font(prop(12.5))
+                                            .color(t.fg_muted),
+                                        );
+                                        ui.add_space(12.0);
+                                        ui.horizontal(|ui| {
+                                            if primer_button(ui, "清空翻译缓存", t, false)
+                                                .clicked()
+                                            {
+                                                want_clear = true;
+                                            }
+                                            if primer_button(ui, "重置内置工作区", t, false)
+                                                .clicked()
+                                            {
+                                                want_reset_ws = true;
+                                            }
+                                        });
+                                    }
+                                });
+                        },
+                    );
+                });
+
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if primer_button(ui, "清空翻译缓存", t, false).clicked() {
-                        want_clear = true;
+                let y = ui.cursor().top();
+                ui.painter().hline(
+                    ui.available_rect_before_wrap().x_range(),
+                    y,
+                    Stroke::new(1.0, t.border_muted),
+                );
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primer_button(ui, "关闭", t, false).clicked() {
+                        want_close = true;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if primer_button(ui, "关闭", t, false).clicked() {
-                            want_close = true;
-                        }
-                    });
                 });
             });
 
+        if let Some(sc) = next_scale {
+            self.state.ui_scale = Some(sc);
+            ctx.set_zoom_factor(sc);
+            changed = true;
+        }
         if changed {
             crate::state::save(&self.state);
+        }
+        if want_toggle_theme {
+            self.toggle_theme();
+        }
+        if want_save_profile {
+            self.request_save_profile();
         }
         if want_test {
             self.request_translate_test();
         }
         if want_clear {
             self.clear_translations();
+        }
+        if want_reset_ws {
+            self.state.layout.reset_builtins();
+            crate::state::save(&self.state);
+            self.status = "已重置内置工作区".to_string();
         }
         if want_close {
             self.translate_modal_open = false;
@@ -4077,6 +5669,13 @@ impl eframe::App for App {
             || self.new_issue_submitting
             || self.repo_labels_loading
             || self.label_submitting
+            || self.repo_home_loading
+            || self.code_loading
+            || self.profile_loading
+            || self.stars_loading
+            || self.gists_loading
+            || self.orgs_loading
+            || self.profile_saving
         {
             self.ctx
                 .request_repaint_after(Duration::from_millis(200));
@@ -4162,6 +5761,7 @@ impl eframe::App for App {
                     crate::dock::PanelKind::Detail => self.detail_panel(ui, &t),
                     crate::dock::PanelKind::Notifications => self.notifications_panel(ui, &t),
                     crate::dock::PanelKind::Search => self.search_panel(ui, &t),
+                    crate::dock::PanelKind::Profile => self.profile_panel(ui, &t),
                 },
             );
             self.dock_runtime = runtime;
@@ -4429,17 +6029,23 @@ fn tab_button(
     ui: &mut Ui,
     icon: Option<IconFn>,
     label: &str,
-    count: u64,
+    count: Option<u64>,
     selected: bool,
     t: &Theme,
 ) -> egui::Response {
     let font = prop(14.0);
     let tw = md::text_width(ui.painter(), label, &font);
-    let count_txt = count.to_string();
     let cf = prop(11.5);
-    let cw = md::text_width(ui.painter(), &count_txt, &cf);
+    let (count_txt, cw_total) = match count {
+        Some(n) => {
+            let s = n.to_string();
+            let cw = md::text_width(ui.painter(), &s, &cf);
+            (Some(s), 8.0 + cw + 14.0)
+        }
+        None => (None, 0.0),
+    };
     let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
-    let w = icon_w + tw + 8.0 + cw + 14.0 + 16.0;
+    let w = icon_w + tw + cw_total + 16.0;
 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
     let p = ui.painter_at(rect);
@@ -4460,12 +6066,15 @@ fn tab_button(
         color,
     );
 
-    let pill = Rect::from_min_size(
-        rect.min + vec2(8.0 + icon_w + tw + 8.0, 10.0),
-        vec2(cw + 14.0, 18.0),
-    );
-    p.rect_filled(pill, CornerRadius::same(9), t.bg_neutral_muted);
-    p.text(pill.center(), Align2::CENTER_CENTER, count_txt, cf, t.fg_muted);
+    if let Some(txt) = count_txt {
+        let cw = md::text_width(&p, &txt, &cf);
+        let pill = Rect::from_min_size(
+            rect.min + vec2(8.0 + icon_w + tw + 8.0, 10.0),
+            vec2(cw + 14.0, 18.0),
+        );
+        p.rect_filled(pill, CornerRadius::same(9), t.bg_neutral_muted);
+        p.text(pill.center(), Align2::CENTER_CENTER, txt, cf, t.fg_muted);
+    }
 
     if selected {
         p.rect_filled(

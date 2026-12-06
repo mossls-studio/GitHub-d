@@ -15,6 +15,8 @@ pub struct State {
     pub maximized: Option<bool>,
     pub translate: crate::translate::TranslateConfig,
     pub layout: crate::dock::WorkspaceState,
+    pub ui_scale: Option<f32>,
+    pub default_tab: Option<String>,
 }
 
 pub fn avatar_cache_path() -> Option<std::path::PathBuf> {
@@ -105,6 +107,14 @@ pub fn load() -> State {
             ws.ensure_valid();
             ws
         },
+        ui_scale: v
+            .get("ui_scale")
+            .and_then(|x| x.as_f64())
+            .map(|f| f as f32),
+        default_tab: v
+            .get("default_tab")
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string()),
     }
 }
 
@@ -124,6 +134,8 @@ pub fn save(state: &State) {
         "maximized": state.maximized,
         "translate": state.translate,
         "layout": state.layout,
+        "ui_scale": state.ui_scale,
+        "default_tab": state.default_tab,
     });
     let _ = std::fs::write(&p, v.to_string());
 }

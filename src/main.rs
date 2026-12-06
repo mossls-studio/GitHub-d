@@ -251,6 +251,21 @@ fn selftest() {
         }
     }
 
+    let t = Instant::now();
+    match c.repo_home("rust-lang", "rust") {
+        Ok(home) => println!(
+            "项目首页接口正常：branch={} entries={} readme={} 耗时={} ms",
+            home.default_branch,
+            home.entries.len(),
+            home.readme.is_some(),
+            t.elapsed().as_millis()
+        ),
+        Err(e) => {
+            eprintln!("项目首页接口失败：{e}");
+            std::process::exit(1);
+        }
+    }
+
     println!("数据层自检通过");
 }
 

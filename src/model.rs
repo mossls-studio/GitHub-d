@@ -136,6 +136,95 @@ pub struct SearchHit {
     pub comment_count: u32,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TreeEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RepoHome {
+    pub default_branch: String,
+    pub description: String,
+    pub homepage_url: String,
+    pub stars: u32,
+    pub forks: u32,
+    pub watchers: u32,
+    pub license: String,
+    pub topics: Vec<String>,
+    pub latest_release: Option<String>,
+    pub entries: Vec<TreeEntry>,
+    pub readme: Option<String>,
+    pub readme_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum RepoObject {
+    Dir(Vec<TreeEntry>),
+    File {
+        name: String,
+        text: Option<String>,
+        is_binary: bool,
+        size: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct PinnedRepo {
+    pub name_with_owner: String,
+    pub description: String,
+    pub stars: u32,
+    pub lang: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UserProfile {
+    pub login: String,
+    pub name: String,
+    pub bio: String,
+    pub company: String,
+    pub location: String,
+    pub website_url: String,
+    pub followers: u32,
+    pub following: u32,
+    pub repo_count: u32,
+    pub pinned: Vec<PinnedRepo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StarredRepo {
+    pub name_with_owner: String,
+    pub description: String,
+    pub stars: u32,
+    pub updated_at: String,
+    pub lang: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GistFile {
+    pub name: String,
+    pub size: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GistItem {
+    pub id: String,
+    pub description: String,
+    pub is_public: bool,
+    pub updated_at: String,
+    pub files: Vec<GistFile>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OrgItem {
+    pub login: String,
+    pub name: String,
+    pub description: String,
+    pub repos: Vec<PinnedRepo>,
+}
+
 /// ISO8601（`2026-12-05T18:14:00Z`）→ Unix 秒
 fn parse_iso(s: &str) -> Option<i64> {
     if s.len() < 19 {

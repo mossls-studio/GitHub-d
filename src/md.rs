@@ -508,7 +508,7 @@ fn highlight_code(code: &str, max_w: f32, t: &Theme) -> LayoutJob {
     job
 }
 
-fn code_block(ui: &mut Ui, code: &str, lang: &str, t: &Theme) {
+pub fn code_block(ui: &mut Ui, code: &str, lang: &str, t: &Theme) {
     let pad = 10.0;
     let header_h = 22.0;
     let avail_w = ui.available_width().max(80.0);
