@@ -236,6 +236,8 @@ pub struct App {
     releases_loading: bool,
     releases_error: Option<String>,
     expanded_releases: HashSet<String>,
+    toggled_releases: HashSet<String>,
+    toggled_asset_groups: HashSet<(String, crate::download::Platform)>,
     downloads: crate::download::DownloadManager,
     download_modal_open: bool,
     download_pending: Option<(String, String, u64, crate::download::Platform)>,
@@ -475,6 +477,8 @@ impl App {
             releases_loading: false,
             releases_error: None,
             expanded_releases: HashSet::new(),
+            toggled_releases: HashSet::new(),
+            toggled_asset_groups: HashSet::new(),
             downloads: crate::download::DownloadManager::new(),
             download_modal_open: false,
             download_pending: None,
@@ -4284,6 +4288,8 @@ impl App {
         let mut want_clear_dl = false;
         let mut cancel_dl_id: Option<u64> = None;
         let mut toggle_expand_tag: Option<String> = None;
+        let mut toggle_card_tag: Option<String> = None;
+        let mut toggle_asset_group: Option<(String, crate::download::Platform)> = None;
         let mut pick_asset: Option<(String, String, u64, crate::download::Platform)> = None;
 
         Frame::new()
@@ -4457,7 +4463,9 @@ impl App {
                             ui.label(RichText::new(msg).font(prop(13.0)).color(t.fg_muted));
                             return;
                         }
-                        for rel in &releases {
+                        for (rel_idx, rel) in releases.iter().enumerate() {
+                            let card_open =
+                                (rel_idx == 0) ^ self.toggled_releases.contains(&rel.tag);
                             Frame::new()
                                 .fill(t.bg_muted)
                                 .stroke(Stroke::new(1.0, t.border_default))
@@ -4485,7 +4493,21 @@ impl App {
                                                     .color(t.attention),
                                             );
                                         }
+                                        if !rel.assets.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "  ·  {} 个附件",
+                                                    rel.assets.len()
+                                                ))
+                                                .font(prop(11.5))
+                                                .color(t.fg_muted),
+                                            );
+                                        }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let card_btn = if card_open { "收起" } else { "展开" };
+                                            if compact_button(ui, card_btn, t, false).clicked() {
+                                                toggle_card_tag = Some(rel.tag.clone());
+                                            }
                                             if !rel.html_url.is_empty()
                                                 && compact_button(ui, "网页查看", t, false).clicked()
                                             {
@@ -4502,6 +4524,9 @@ impl App {
                                             }
                                         });
                                     });
+                                    if !card_open {
+                                        return;
+                                    }
                                     if !rel.body.trim().is_empty() {
                                         ui.add_space(8.0);
                                         let mut md_ctx = md::MdContext {
@@ -4513,8 +4538,7 @@ impl App {
                                             hard_breaks: false,
                                         };
                                         let line_cnt = rel.body.lines().count();
-                                        let char_cnt = rel.body.chars().count();
-                                        let is_long = line_cnt > 10 || char_cnt > 500;
+                                        let is_long = line_cnt > 12;
                                         let expanded = self.expanded_releases.contains(&rel.tag);
                                         if is_long && !expanded {
                                             let preview: String =
@@ -4551,6 +4575,7 @@ impl App {
                                                 .color(t.fg_default),
                                         );
                                         ui.add_space(6.0);
+                                        let small_release = rel.assets.len() <= 4;
                                         for plat in crate::download::Platform::ALL_ORDERED {
                                             let group: Vec<&ReleaseAsset> = rel
                                                 .assets
@@ -4562,36 +4587,44 @@ impl App {
                                             if group.is_empty() {
                                                 continue;
                                             }
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({})",
-                                                    plat.label(),
-                                                    group.len()
-                                                ))
-                                                .font(bold(11.5))
-                                                .color(t.fg_muted),
+                                            let default_open = small_release
+                                                || plat == crate::download::Platform::Windows;
+                                            let group_open = default_open
+                                                ^ self
+                                                    .toggled_asset_groups
+                                                    .contains(&(rel.tag.clone(), plat));
+                                            let hdr_lbl = format!(
+                                                "{} ({}) · {}",
+                                                plat.label(),
+                                                group.len(),
+                                                if group_open { "收起" } else { "展开" }
                                             );
-                                            ui.add_space(3.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                for a in group {
-                                                    let sz_s = format_bytes(a.size);
-                                                    let lbl = format!("{} ({sz_s})", a.name);
-                                                    if compact_button(ui, &lbl, t, false)
-                                                        .on_hover_text(format!(
-                                                            "点击选择下载目录\n{}",
-                                                            a.download_url
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        pick_asset = Some((
-                                                            a.name.clone(),
-                                                            a.download_url.clone(),
-                                                            a.size,
-                                                            plat,
-                                                        ));
+                                            if chip_button(ui, &hdr_lbl, group_open, t).clicked() {
+                                                toggle_asset_group = Some((rel.tag.clone(), plat));
+                                            }
+                                            if group_open {
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for a in group {
+                                                        let sz_s = format_bytes(a.size);
+                                                        let lbl = format!("{} ({sz_s})", a.name);
+                                                        if compact_button(ui, &lbl, t, false)
+                                                            .on_hover_text(format!(
+                                                                "点击选择下载目录\n{}",
+                                                                a.download_url
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            pick_asset = Some((
+                                                                a.name.clone(),
+                                                                a.download_url.clone(),
+                                                                a.size,
+                                                                plat,
+                                                            ));
+                                                        }
                                                     }
-                                                }
-                                            });
+                                                });
+                                            }
                                             ui.add_space(6.0);
                                         }
                                     }
@@ -4619,6 +4652,16 @@ impl App {
         if let Some(tag) = toggle_expand_tag {
             if !self.expanded_releases.remove(&tag) {
                 self.expanded_releases.insert(tag);
+            }
+        }
+        if let Some(tag) = toggle_card_tag {
+            if !self.toggled_releases.remove(&tag) {
+                self.toggled_releases.insert(tag);
+            }
+        }
+        if let Some(key) = toggle_asset_group {
+            if !self.toggled_asset_groups.remove(&key) {
+                self.toggled_asset_groups.insert(key);
             }
         }
         if let Some((name, url, size, plat)) = pick_asset {
