@@ -137,3 +137,193 @@ pub fn dots(p: &Painter, c: Pos2, r: f32, col: Color32) {
         p.circle_filled(c + vec2(i as f32 * r * 0.75, 0.0), r * 0.22, col);
     }
 }
+
+/// 通知铃铛
+pub fn bell(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.19);
+    // 顶部小环
+    p.circle_stroke(c + vec2(0.0, -r * 0.78), r * 0.14, s);
+    // 铃身轮廓（上半圆弧 + 下扩裙边）
+    let mut pts = Vec::with_capacity(14);
+    for i in 0..=8 {
+        let a = std::f32::consts::PI + std::f32::consts::PI * (i as f32 / 8.0);
+        pts.push(c + vec2(a.cos() * r * 0.56, -r * 0.12 + a.sin() * r * 0.54));
+    }
+    pts.push(c + vec2(r * 0.76, r * 0.42));
+    pts.push(c + vec2(-r * 0.76, r * 0.42));
+    pts.push(pts[0]);
+    for w in pts.windows(2) {
+        p.line_segment([w[0], w[1]], s);
+    }
+    // 底部铃舌
+    p.circle_filled(c + vec2(0.0, r * 0.68), r * 0.17, col);
+}
+
+/// 加号（新建）
+pub fn plus(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.22);
+    let d = r * 0.72;
+    p.line_segment([c + vec2(-d, 0.0), c + vec2(d, 0.0)], s);
+    p.line_segment([c + vec2(0.0, -d), c + vec2(0.0, d)], s);
+}
+
+/// 地球（翻译 / 语言）
+pub fn globe(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.18);
+    let rad = r * 0.85;
+    p.circle_stroke(c, rad, s);
+    p.line_segment([c + vec2(-rad, 0.0), c + vec2(rad, 0.0)], s);
+    // 上下两条纬线
+    let wy = rad * 0.48;
+    let wx = (rad * rad - wy * wy).sqrt();
+    p.line_segment([c + vec2(-wx, -wy), c + vec2(wx, -wy)], s);
+    p.line_segment([c + vec2(-wx, wy), c + vec2(wx, wy)], s);
+    // 中央竖直经线弧
+    let n = 10;
+    let mut left_prev = None;
+    let mut right_prev = None;
+    for i in 0..=n {
+        let t = -1.0 + 2.0 * (i as f32 / n as f32);
+        let y = t * rad;
+        let x = (1.0 - t * t).max(0.0).sqrt() * rad * 0.46;
+        let pl = c + vec2(-x, y);
+        let pr = c + vec2(x, y);
+        if let Some(lp) = left_prev {
+            p.line_segment([lp, pl], s);
+        }
+        if let Some(rp) = right_prev {
+            p.line_segment([rp, pr], s);
+        }
+        left_prev = Some(pl);
+        right_prev = Some(pr);
+    }
+}
+
+/// 个人资料人像
+pub fn person(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.19);
+    p.circle_stroke(c + vec2(0.0, -r * 0.34), r * 0.34, s);
+    let mut prev = None;
+    for i in 0..=10 {
+        let a = std::f32::consts::PI * (i as f32 / 10.0);
+        let pt = c + vec2(-a.cos() * r * 0.72, r * 0.72 - a.sin() * r * 0.5);
+        if let Some(q) = prev {
+            p.line_segment([q, pt], s);
+        }
+        prev = Some(pt);
+    }
+}
+
+/// 代码尖括号（Gists）
+pub fn code(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.2);
+    let dx = r * 0.32;
+    let dy = r * 0.42;
+    p.line_segment([c + vec2(-dx, -dy), c + vec2(-dx - r * 0.42, 0.0)], s);
+    p.line_segment([c + vec2(-dx - r * 0.42, 0.0), c + vec2(-dx, dy)], s);
+    p.line_segment([c + vec2(dx, -dy), c + vec2(dx + r * 0.42, 0.0)], s);
+    p.line_segment([c + vec2(dx + r * 0.42, 0.0), c + vec2(dx, dy)], s);
+}
+
+/// 组织建筑
+pub fn org(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.18);
+    let body = Rect::from_center_size(c, vec2(r * 1.45, r * 1.55));
+    p.rect_stroke(body, r * 0.15, s, StrokeKind::Middle);
+    for row in [-0.32f32, 0.12f32] {
+        for col_x in [-0.28f32, 0.28f32] {
+            let dot = Rect::from_center_size(
+                c + vec2(r * col_x, r * row),
+                vec2(r * 0.22, r * 0.22),
+            );
+            p.rect_filled(dot, 0.5, col);
+        }
+    }
+    p.line_segment([c + vec2(0.0, r * 0.44), c + vec2(0.0, r * 0.78)], s);
+}
+
+/// 齿轮（设置）
+pub fn gear(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.19);
+    p.circle_stroke(c, r * 0.36, s);
+    p.circle_stroke(c, r * 0.66, s);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let dir = vec2(a.cos(), a.sin());
+        p.line_segment([c + dir * r * 0.66, c + dir * r * 0.92], s);
+    }
+}
+
+/// 太阳（浅色模式）
+pub fn sun(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.19);
+    p.circle_stroke(c, r * 0.42, s);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        let dir = vec2(a.cos(), a.sin());
+        p.line_segment([c + dir * r * 0.64, c + dir * r * 0.92], s);
+    }
+}
+
+/// 月亮（深色模式）
+pub fn moon(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.2);
+    let mut prev = None;
+    for i in 0..=14 {
+        let a = -0.35 + (std::f32::consts::PI * 1.38) * (i as f32 / 14.0);
+        let pt = c + vec2(a.cos() * r * 0.72, a.sin() * r * 0.72);
+        if let Some(q) = prev {
+            p.line_segment([q, pt], s);
+        }
+        prev = Some(pt);
+    }
+}
+
+/// 关闭叉号
+pub fn close(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.22);
+    let d = r * 0.56;
+    p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], s);
+    p.line_segment([c + vec2(d, -d), c + vec2(-d, d)], s);
+}
+
+/// 宽屏 / 还原
+pub fn expand(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.19);
+    let d = r * 0.64;
+    let arm = r * 0.36;
+    // 右上角箭头
+    p.line_segment([c + vec2(d - arm, -d), c + vec2(d, -d)], s);
+    p.line_segment([c + vec2(d, -d), c + vec2(d, -d + arm)], s);
+    p.line_segment([c + vec2(d, -d), c + vec2(r * 0.12, -r * 0.12)], s);
+    // 左下角箭头
+    p.line_segment([c + vec2(-d, d), c + vec2(-d + arm, d)], s);
+    p.line_segment([c + vec2(-d, d), c + vec2(-d, d - arm)], s);
+    p.line_segment([c + vec2(-d, d), c + vec2(-r * 0.12, r * 0.12)], s);
+}
+
+/// 在浏览器中打开
+pub fn external_link(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.19);
+    let d = r * 0.68;
+    // 左下开放方框
+    p.line_segment([c + vec2(-d, -d * 0.3), c + vec2(-d, d)], s);
+    p.line_segment([c + vec2(-d, d), c + vec2(d * 0.45, d)], s);
+    p.line_segment([c + vec2(-d, -d * 0.3), c + vec2(0.0, -d * 0.3)], s);
+    p.line_segment([c + vec2(d * 0.45, d), c + vec2(d * 0.45, r * 0.1)], s);
+    // 右上箭头
+    p.line_segment([c + vec2(-r * 0.05, r * 0.05), c + vec2(d, -d)], s);
+    p.line_segment([c + vec2(d - r * 0.45, -d), c + vec2(d, -d)], s);
+    p.line_segment([c + vec2(d, -d), c + vec2(d, -d + r * 0.45)], s);
+}
+
+/// 复制
+pub fn copy(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.18);
+    let front = Rect::from_center_size(c + vec2(r * 0.16, r * 0.16), vec2(r * 0.95, r * 1.05));
+    p.rect_stroke(front, r * 0.18, s, StrokeKind::Middle);
+    // 后方错开矩形的左+上边
+    let bmin = c + vec2(-r * 0.62, -r * 0.68);
+    p.line_segment([bmin, bmin + vec2(r * 0.85, 0.0)], s);
+    p.line_segment([bmin, bmin + vec2(0.0, r * 0.95)], s);
+}

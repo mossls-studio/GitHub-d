@@ -1666,6 +1666,7 @@ impl App {
         let mut want_jump: Option<String> = None;
         let mut want_toggle_profile = false;
         let mut want_open_translate = false;
+        let mut want_new_issue = false;
 
         let unread_count = self.notifications.iter().filter(|n| n.unread).count();
 
@@ -1696,25 +1697,12 @@ impl App {
                     if chip_button(ui, "仓库", self.view == MainView::Repo, t).clicked() {
                         want_view = Some(MainView::Repo);
                     }
-                    let notif_label = if unread_count > 0 {
-                        format!("通知 ({unread_count})")
-                    } else {
-                        "通知".to_string()
-                    };
-                    if chip_button(ui, &notif_label, self.view == MainView::Notifications, t)
-                        .clicked()
-                    {
-                        want_view = Some(MainView::Notifications);
-                    }
-                    if chip_button(ui, "全局搜", self.view == MainView::Search, t).clicked() {
-                        want_view = Some(MainView::Search);
-                    }
 
                     ui.add_space(4.0);
                     let jump_resp = ui.add(
                         TextEdit::singleline(&mut self.jump_input)
                             .hint_text("直达 owner/repo (Ctrl+K)")
-                            .desired_width(150.0),
+                            .desired_width(180.0),
                     );
                     if self.focus_jump {
                         jump_resp.request_focus();
@@ -1764,18 +1752,63 @@ impl App {
                             want_toggle_profile = true;
                         }
 
-                        if chip_button(ui, "译", self.state.translate.enabled, t)
-                            .on_hover_text("全局内容翻译设置")
-                            .clicked()
+                        let bell_tip = if unread_count > 0 {
+                            format!("通知收件箱（{unread_count} 条未读）")
+                        } else {
+                            "通知收件箱".to_string()
+                        };
+                        if icon_button(
+                            ui,
+                            icons::bell,
+                            self.view == MainView::Notifications,
+                            unread_count > 0,
+                            &bell_tip,
+                            t,
+                        )
+                        .clicked()
+                        {
+                            want_view = Some(MainView::Notifications);
+                        }
+
+                        if icon_button(
+                            ui,
+                            icons::globe,
+                            self.state.translate.enabled,
+                            false,
+                            "全局内容翻译设置",
+                            t,
+                        )
+                        .clicked()
                         {
                             want_open_translate = true;
                         }
 
-                        if primer_button_icon(ui, "刷新", Some(icons::refresh), t, true).clicked() {
+                        if self.selected_repo.is_some()
+                            && icon_button(ui, icons::plus, false, false, "新建 Issue", t).clicked()
+                        {
+                            want_new_issue = true;
+                        }
+
+                        if icon_button(ui, icons::refresh, false, false, "刷新当前视图 (F5)", t)
+                            .clicked()
+                        {
                             want_refresh = true;
                         }
 
-                        let filter_w = (ui.available_width() - 28.0).clamp(110.0, 175.0);
+                        if icon_button(
+                            ui,
+                            icons::search,
+                            self.view == MainView::Search,
+                            false,
+                            "跨仓全局搜索",
+                            t,
+                        )
+                        .clicked()
+                        {
+                            want_view = Some(MainView::Search);
+                        }
+
+                        let filter_w = (ui.available_width() - 28.0).clamp(120.0, 200.0);
                         ui.add(
                             TextEdit::singleline(&mut self.item_filter)
                                 .hint_text("筛选标题 / 作者 / #号")
@@ -1793,6 +1826,11 @@ impl App {
         }
         if want_open_translate {
             self.translate_modal_open = !self.translate_modal_open;
+            self.profile_menu_open = false;
+        }
+        if want_new_issue {
+            self.new_issue_open = true;
+            self.new_issue_error = None;
             self.profile_menu_open = false;
         }
         if let Some(v) = want_view {
@@ -1963,13 +2001,21 @@ impl App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.add_space(10.0);
-                if tab_button(ui, "Issues", self.items.issue_total, self.tab == Tab::Issues, t)
-                    .clicked()
+                if tab_button(
+                    ui,
+                    Some(icons::issue_open),
+                    "Issues",
+                    self.items.issue_total,
+                    self.tab == Tab::Issues,
+                    t,
+                )
+                .clicked()
                 {
                     want_tab = Some(Tab::Issues);
                 }
                 if tab_button(
                     ui,
+                    Some(icons::pr_open),
                     "Pull requests",
                     self.items.pr_total,
                     self.tab == Tab::PullRequests,
@@ -2556,7 +2602,7 @@ impl App {
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if compact_button(ui, "关闭", t, false).clicked() {
+                    if icon_button(ui, icons::close, false, false, "关闭详情 (Esc)", t).clicked() {
                         want_close = true;
                     }
                     if let Some(d) = &self.detail {
@@ -2587,8 +2633,14 @@ impl App {
                                 want_tab = Some(DetailTab::Files);
                             }
                         }
-                        let wide_label = if self.detail_wide { "还原" } else { "宽屏" };
-                        if compact_button(ui, wide_label, t, false).clicked() {
+                        let wide_tip = if self.detail_wide {
+                            "还原详情栏宽度"
+                        } else {
+                            "宽屏模式"
+                        };
+                        if icon_button(ui, icons::expand, self.detail_wide, false, wide_tip, t)
+                            .clicked()
+                        {
                             want_wide = Some(!self.detail_wide);
                         }
 
@@ -2621,10 +2673,19 @@ impl App {
                         }
                     }
                     if let Some(url) = self.current_item_url() {
-                        if compact_button(ui, "浏览器", t, false).clicked() {
+                        if icon_button(
+                            ui,
+                            icons::external_link,
+                            false,
+                            false,
+                            "在浏览器中打开 (o)",
+                            t,
+                        )
+                        .clicked()
+                        {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
                         }
-                        if compact_button(ui, "复制链接", t, false).clicked() {
+                        if icon_button(ui, icons::copy, false, false, "复制链接 (c)", t).clicked() {
                             ui.ctx().copy_text(url);
                             self.status = "已复制链接到剪贴板".to_string();
                         }
@@ -3189,9 +3250,9 @@ impl App {
                             ui.painter().hline(xr, y, Stroke::new(1.0, t.border_muted));
                             ui.add_space(4.0);
                         };
-                        let menu_item = |ui: &mut Ui, label: &str| -> bool {
+                        let menu_item = |ui: &mut Ui, icon: IconFn, label: &str| -> bool {
                             let (rect, resp) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 28.0),
+                                vec2(ui.available_width(), 30.0),
                                 Sense::click(),
                             );
                             if resp.hovered() {
@@ -3199,8 +3260,14 @@ impl App {
                                 ui.painter()
                                     .rect_filled(rect, CornerRadius::same(6), t.bg_muted);
                             }
+                            icon(
+                                &ui.painter_at(rect),
+                                pos2(rect.left() + 14.0, rect.center().y),
+                                6.5,
+                                t.fg_muted,
+                            );
                             ui.painter().text(
-                                pos2(rect.left() + 10.0, rect.center().y),
+                                pos2(rect.left() + 30.0, rect.center().y),
                                 Align2::LEFT_CENTER,
                                 label,
                                 prop(12.5),
@@ -3211,24 +3278,24 @@ impl App {
 
                         sep(ui);
                         if !self.login.is_empty() {
-                            if menu_item(ui, "个人资料") {
+                            if menu_item(ui, icons::person, "个人资料") {
                                 open_url = Some(format!("https://github.com/{}", self.login));
                                 close_menu = true;
                             }
-                            if menu_item(ui, "存储库") {
+                            if menu_item(ui, icons::repo, "存储库") {
                                 want_repo_view = true;
                                 close_menu = true;
                             }
-                            if menu_item(ui, "星星 (Stars)") {
+                            if menu_item(ui, icons::star, "星星 (Stars)") {
                                 open_url =
                                     Some(format!("https://github.com/{}?tab=stars", self.login));
                                 close_menu = true;
                             }
-                            if menu_item(ui, "Gists") {
+                            if menu_item(ui, icons::code, "Gists") {
                                 open_url = Some(format!("https://gist.github.com/{}", self.login));
                                 close_menu = true;
                             }
-                            if menu_item(ui, "组织") {
+                            if menu_item(ui, icons::org, "组织") {
                                 open_url = Some(
                                     "https://github.com/settings/organizations".to_string(),
                                 );
@@ -3236,24 +3303,24 @@ impl App {
                             }
                             sep(ui);
                         }
-                        if menu_item(ui, "全局翻译设置…") {
+                        if menu_item(ui, icons::globe, "全局翻译设置…") {
                             want_translate_modal = true;
                             close_menu = true;
                         }
-                        let theme_txt = match t.mode {
-                            Mode::Dark => "外观：切换为浅色",
-                            Mode::Light => "外观：切换为深色",
+                        let (theme_icon, theme_txt) = match t.mode {
+                            Mode::Dark => (icons::sun as IconFn, "外观：切换为浅色"),
+                            Mode::Light => (icons::moon as IconFn, "外观：切换为深色"),
                         };
-                        if menu_item(ui, theme_txt) {
+                        if menu_item(ui, theme_icon, theme_txt) {
                             want_toggle_theme = true;
                             close_menu = true;
                         }
-                        if menu_item(ui, "刷新全部数据") {
+                        if menu_item(ui, icons::refresh, "刷新全部数据") {
                             want_refresh = true;
                             close_menu = true;
                         }
                         sep(ui);
-                        if menu_item(ui, "GitHub 网页设置") {
+                        if menu_item(ui, icons::gear, "GitHub 网页设置") {
                             open_url = Some("https://github.com/settings/profile".to_string());
                             close_menu = true;
                         }
@@ -3297,23 +3364,35 @@ impl App {
         if !self.translate_modal_open {
             return;
         }
+        modal_backdrop(ctx);
         let mut changed = false;
         let mut want_test = false;
         let mut want_clear = false;
         let mut want_close = false;
 
+        let win_frame = Frame::new()
+            .fill(t.bg_overlay)
+            .stroke(Stroke::new(1.0, t.border_default))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(20, 16));
+
         egui::Window::new("全局内容翻译设置")
             .collapsible(false)
             .resizable(false)
-            .default_width(480.0)
+            .frame(win_frame)
+            .fixed_size(vec2(500.0, 0.0))
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("仅翻译 GitHub 仓库、Issue、PR、评论内容；本软件 UI 文本保持原样。")
-                        .font(prop(12.0))
-                        .color(t.fg_muted),
+                ui.set_width(460.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("仅翻译 GitHub 仓库、Issue、PR、评论内容；本软件 UI 文本保持原样。")
+                            .font(prop(12.0))
+                            .color(t.fg_muted),
+                    )
+                    .wrap(),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 if ui
                     .checkbox(&mut self.state.translate.enabled, "启用全局内容翻译")
@@ -3321,10 +3400,18 @@ impl App {
                 {
                     changed = true;
                 }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("翻译引擎：").font(prop(12.5)).color(t.fg_default));
+                    ui.allocate_ui_with_layout(
+                        vec2(72.0, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("翻译引擎").font(prop(12.5)).color(t.fg_muted),
+                            );
+                        },
+                    );
                     if chip_button(
                         ui,
                         "Google 翻译（免 Key）",
@@ -3348,10 +3435,18 @@ impl App {
                         changed = true;
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("目标语言：").font(prop(12.5)).color(t.fg_default));
+                    ui.allocate_ui_with_layout(
+                        vec2(72.0, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new("目标语言").font(prop(12.5)).color(t.fg_muted),
+                            );
+                        },
+                    );
                     for (label, code) in [
                         ("简体中文", "zh-CN"),
                         ("繁體中文", "zh-TW"),
@@ -3368,10 +3463,12 @@ impl App {
                         }
                     }
                 });
-                ui.add_space(8.0);
+                ui.add_space(12.0);
 
-                ui.label(RichText::new("翻译范围过滤：").font(bold(12.5)).color(t.fg_default));
+                ui.label(RichText::new("翻译范围过滤").font(bold(12.5)).color(t.fg_default));
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
                     if ui
                         .checkbox(&mut self.state.translate.repo_name, "项目名称")
                         .changed()
@@ -3397,6 +3494,7 @@ impl App {
                         changed = true;
                     }
                 });
+                ui.add_space(4.0);
                 if ui
                     .checkbox(&mut self.state.translate.bilingual, "双语对照显示（保留原文）")
                     .changed()
@@ -3405,19 +3503,20 @@ impl App {
                 }
 
                 if self.state.translate.provider == crate::translate::Provider::Microsoft {
-                    ui.add_space(6.0);
+                    ui.add_space(10.0);
                     ui.label(
-                        RichText::new("微软 API Key（可选，留空则自动使用免 Key Edge 通道）：")
+                        RichText::new("微软 API Key（可选，留空则自动使用免 Key Edge 通道）")
                             .font(prop(11.5))
                             .color(t.fg_muted),
                     );
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
                             .add(
                                 TextEdit::singleline(&mut self.state.translate.azure_key)
                                     .password(true)
                                     .hint_text("Azure Translator Key（可留空）")
-                                    .desired_width(240.0),
+                                    .desired_width(280.0),
                             )
                             .changed()
                         {
@@ -3427,7 +3526,7 @@ impl App {
                             .add(
                                 TextEdit::singleline(&mut self.state.translate.azure_region)
                                     .hint_text("Region，如 eastasia")
-                                    .desired_width(140.0),
+                                    .desired_width(168.0),
                             )
                             .changed()
                         {
@@ -3436,17 +3535,18 @@ impl App {
                     });
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 Frame::new()
                     .fill(t.bg_muted)
                     .stroke(Stroke::new(1.0, t.border_default))
-                    .corner_radius(6)
-                    .inner_margin(Margin::same(8))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let input_w = (ui.available_width() - 90.0).max(180.0);
                             ui.add(
                                 TextEdit::singleline(&mut self.trans_test_input)
-                                    .desired_width(310.0),
+                                    .desired_width(input_w),
                             );
                             let test_lbl = if self.trans_test_loading {
                                 "测试中…"
@@ -3460,15 +3560,29 @@ impl App {
                             }
                         });
                         if let Some(out) = &self.trans_test_output {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(out).font(prop(12.0)).color(t.success));
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(out).font(prop(12.0)).color(t.success),
+                                )
+                                .wrap(),
+                            );
                         }
                         if let Some(err) = &self.trans_test_err {
-                            ui.add_space(4.0);
-                            ui.label(RichText::new(err).font(prop(12.0)).color(t.danger));
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(err).font(prop(12.0)).color(t.danger),
+                                )
+                                .wrap(),
+                            );
                         }
                     });
 
+                ui.add_space(14.0);
+                let y = ui.cursor().top();
+                let xr = ui.available_rect_before_wrap().x_range();
+                ui.painter().hline(xr, y, Stroke::new(1.0, t.border_muted));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if primer_button(ui, "清空翻译缓存", t, false).clicked() {
@@ -3500,6 +3614,7 @@ impl App {
         if !self.new_issue_open {
             return;
         }
+        modal_backdrop(ctx);
         let repo_name = self
             .selected_repo
             .and_then(|i| self.repos.get(i))
@@ -3508,9 +3623,16 @@ impl App {
         let mut want_submit = false;
         let mut want_cancel = false;
 
+        let win_frame = Frame::new()
+            .fill(t.bg_overlay)
+            .stroke(Stroke::new(1.0, t.border_default))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(20, 16));
+
         egui::Window::new("新建 Issue")
             .collapsible(false)
             .resizable(true)
+            .frame(win_frame)
             .default_width(520.0)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(ctx, |ui| {
@@ -3956,13 +4078,76 @@ fn load_texture_from_bytes(
     Some(ctx.load_texture(name, color_img, egui::TextureOptions::LINEAR))
 }
 
-fn tab_button(ui: &mut Ui, label: &str, count: u64, selected: bool, t: &Theme) -> egui::Response {
+fn modal_backdrop(ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fixed_pos(screen.min)
+        .show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
+        });
+}
+
+fn icon_button(
+    ui: &mut Ui,
+    icon: IconFn,
+    selected: bool,
+    badge_dot: bool,
+    tooltip: &str,
+    t: &Theme,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+    let p = ui.painter_at(rect);
+    let bg = if selected {
+        t.accent_muted
+    } else if resp.hovered() {
+        t.btn_bg_hover
+    } else {
+        t.btn_bg
+    };
+    let border = if selected {
+        t.accent_emphasis
+    } else {
+        t.border_default
+    };
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, border), StrokeKind::Inside);
+    let fg = if selected || resp.hovered() {
+        t.fg_default
+    } else {
+        t.fg_muted
+    };
+    icon(&p, rect.center(), 7.5, fg);
+    if badge_dot {
+        p.circle_filled(
+            pos2(rect.right() - 5.5, rect.top() + 5.5),
+            3.2,
+            t.accent_emphasis,
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn tab_button(
+    ui: &mut Ui,
+    icon: Option<IconFn>,
+    label: &str,
+    count: u64,
+    selected: bool,
+    t: &Theme,
+) -> egui::Response {
     let font = prop(14.0);
     let tw = md::text_width(ui.painter(), label, &font);
     let count_txt = count.to_string();
     let cf = prop(11.5);
     let cw = md::text_width(ui.painter(), &count_txt, &cf);
-    let w = tw + 8.0 + cw + 14.0 + 16.0;
+    let icon_w = if icon.is_some() { 20.0 } else { 0.0 };
+    let w = icon_w + tw + 8.0 + cw + 14.0 + 16.0;
 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
     let p = ui.painter_at(rect);
@@ -3972,15 +4157,21 @@ fn tab_button(ui: &mut Ui, label: &str, count: u64, selected: bool, t: &Theme) -
     } else {
         t.fg_muted
     };
+    if let Some(f) = icon {
+        f(&p, pos2(rect.min.x + 15.0, rect.min.y + 18.0), 6.8, color);
+    }
     p.text(
-        rect.min + vec2(8.0, 9.0),
+        rect.min + vec2(8.0 + icon_w, 9.0),
         Align2::LEFT_TOP,
         label,
         font,
         color,
     );
 
-    let pill = Rect::from_min_size(rect.min + vec2(8.0 + tw + 8.0, 10.0), vec2(cw + 14.0, 18.0));
+    let pill = Rect::from_min_size(
+        rect.min + vec2(8.0 + icon_w + tw + 8.0, 10.0),
+        vec2(cw + 14.0, 18.0),
+    );
     p.rect_filled(pill, CornerRadius::same(9), t.bg_neutral_muted);
     p.text(pill.center(), Align2::CENTER_CENTER, count_txt, cf, t.fg_muted);
 
