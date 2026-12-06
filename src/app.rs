@@ -150,7 +150,15 @@ enum SettingsTab {
     Profile,
     Appearance,
     Translate,
+    Download,
     Storage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FolderPickTarget {
+    DownloadModal,
+    SettingsDefault,
+    SettingsPreset,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -227,6 +235,14 @@ pub struct App {
     releases: Vec<ReleaseItem>,
     releases_loading: bool,
     releases_error: Option<String>,
+    expanded_releases: HashSet<String>,
+    downloads: crate::download::DownloadManager,
+    download_modal_open: bool,
+    download_pending: Option<(String, String, u64, crate::download::Platform)>,
+    download_dir_draft: String,
+    preset_label_draft: String,
+    preset_path_draft: String,
+    folder_pick_rx: Option<Receiver<(FolderPickTarget, String)>>,
     code_path: String,
     code_entries: Vec<TreeEntry>,
     code_file: Option<(String, Option<String>, bool, u64)>,
@@ -458,6 +474,14 @@ impl App {
             releases: Vec::new(),
             releases_loading: false,
             releases_error: None,
+            expanded_releases: HashSet::new(),
+            downloads: crate::download::DownloadManager::new(),
+            download_modal_open: false,
+            download_pending: None,
+            download_dir_draft: state.download.default_dir.clone(),
+            preset_label_draft: String::new(),
+            preset_path_draft: String::new(),
+            folder_pick_rx: None,
             code_path: String::new(),
             code_entries: Vec::new(),
             code_file: None,
@@ -601,6 +625,37 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
         }
+        let picked = self
+            .folder_pick_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some((target, path)) = picked {
+            self.folder_pick_rx = None;
+            match target {
+                FolderPickTarget::DownloadModal => {
+                    self.download_dir_draft = path;
+                }
+                FolderPickTarget::SettingsDefault => {
+                    self.state.download.default_dir = path;
+                    crate::state::save(&self.state);
+                }
+                FolderPickTarget::SettingsPreset => {
+                    self.preset_path_draft = path;
+                }
+            }
+        }
+    }
+
+    fn spawn_folder_pick(&mut self, target: FolderPickTarget, initial: String) {
+        let (tx, rx) = channel();
+        self.folder_pick_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            if let Some(path) = crate::download::pick_folder_dialog(&initial) {
+                let _ = tx.send((target, path));
+                ctx.request_repaint();
+            }
+        });
     }
 
     fn handle(&mut self, msg: Msg) {
@@ -4226,6 +4281,10 @@ impl App {
 
         let mut want_close = false;
         let mut want_refresh = false;
+        let mut want_clear_dl = false;
+        let mut cancel_dl_id: Option<u64> = None;
+        let mut toggle_expand_tag: Option<String> = None;
+        let mut pick_asset: Option<(String, String, u64, crate::download::Platform)> = None;
 
         Frame::new()
             .inner_margin(Margin::symmetric(16, 10))
@@ -4263,6 +4322,7 @@ impl App {
         let releases = self.releases.clone();
         let err = self.releases_error.clone();
         let loading = self.releases_loading;
+        let has_dl_tasks = !self.downloads.tasks.is_empty();
 
         ScrollArea::vertical()
             .id_salt("detail_releases_scroll")
@@ -4271,6 +4331,119 @@ impl App {
                 Frame::new()
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
+                        if has_dl_tasks {
+                            Frame::new()
+                                .fill(t.bg_default)
+                                .stroke(Stroke::new(1.0, t.border_default))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("下载队列")
+                                                .font(bold(13.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if compact_button(ui, "清除已完成", t, false).clicked()
+                                            {
+                                                want_clear_dl = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    for task in &self.downloads.tasks {
+                                        let (dl, tot, thr, st, speed_mb) = task.snapshot();
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&task.name)
+                                                    .font(bold(12.0))
+                                                    .color(t.fg_default),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    match &st {
+                                                        crate::download::DownloadStatus::Starting
+                                                        | crate::download::DownloadStatus::Running => {
+                                                            if compact_button(ui, "取消", t, false)
+                                                                .clicked()
+                                                            {
+                                                                cancel_dl_id = Some(task.id);
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{speed_mb:.1} MB/s · {thr} 线程"
+                                                                ))
+                                                                .font(mono(11.0))
+                                                                .color(t.fg_muted),
+                                                            );
+                                                        }
+                                                        crate::download::DownloadStatus::Done(msg) => {
+                                                            if compact_button(
+                                                                ui,
+                                                                "打开文件夹",
+                                                                t,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                crate::download::open_folder_select(
+                                                                    &task.dest_path,
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(msg)
+                                                                    .font(prop(11.5))
+                                                                    .color(t.open),
+                                                            );
+                                                        }
+                                                        crate::download::DownloadStatus::Cancelled => {
+                                                            ui.label(
+                                                                RichText::new("已取消")
+                                                                    .font(prop(11.5))
+                                                                    .color(t.fg_subtle),
+                                                            );
+                                                        }
+                                                        crate::download::DownloadStatus::Error(e) => {
+                                                            ui.label(
+                                                                RichText::new(e)
+                                                                    .font(prop(11.5))
+                                                                    .color(t.danger),
+                                                            );
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        if tot > 0 {
+                                            let frac = (dl as f32 / tot as f32).clamp(0.0, 1.0);
+                                            let (bar_r, _) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 6.0),
+                                                Sense::hover(),
+                                            );
+                                            let bp = ui.painter_at(bar_r);
+                                            bp.rect_filled(
+                                                bar_r,
+                                                CornerRadius::same(3),
+                                                t.bg_inset,
+                                            );
+                                            let fill_r = Rect::from_min_size(
+                                                bar_r.min,
+                                                vec2(bar_r.width() * frac, 6.0),
+                                            );
+                                            bp.rect_filled(
+                                                fill_r,
+                                                CornerRadius::same(3),
+                                                t.accent_emphasis,
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
+
                         if let Some(e) = &err {
                             ui.label(RichText::new(e).font(prop(13.0)).color(t.danger));
                             return;
@@ -4339,36 +4512,88 @@ impl App {
                                             dark: t.mode == Mode::Dark,
                                             hard_breaks: false,
                                         };
-                                        md::render_with(ui, &rel.body, t, &mut md_ctx);
+                                        let line_cnt = rel.body.lines().count();
+                                        let char_cnt = rel.body.chars().count();
+                                        let is_long = line_cnt > 10 || char_cnt > 500;
+                                        let expanded = self.expanded_releases.contains(&rel.tag);
+                                        if is_long && !expanded {
+                                            let preview: String =
+                                                rel.body.lines().take(8).collect::<Vec<_>>().join("\n");
+                                            md::render_with(ui, &preview, t, &mut md_ctx);
+                                            ui.add_space(4.0);
+                                            if compact_button(
+                                                ui,
+                                                &format!("展开全部发布说明（共 {line_cnt} 行）"),
+                                                t,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                toggle_expand_tag = Some(rel.tag.clone());
+                                            }
+                                        } else {
+                                            md::render_with(ui, &rel.body, t, &mut md_ctx);
+                                            if is_long {
+                                                ui.add_space(4.0);
+                                                if compact_button(ui, "收起发布说明", t, false)
+                                                    .clicked()
+                                                {
+                                                    toggle_expand_tag = Some(rel.tag.clone());
+                                                }
+                                            }
+                                        }
                                     }
                                     if !rel.assets.is_empty() {
                                         ui.add_space(10.0);
                                         ui.label(
                                             RichText::new(format!("附件 ({})", rel.assets.len()))
-                                                .font(bold(12.0))
-                                                .color(t.fg_muted),
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
                                         );
-                                        ui.add_space(4.0);
-                                        ui.horizontal_wrapped(|ui| {
-                                            for a in &rel.assets {
-                                                let sz_s = if a.size >= 1024 * 1024 {
-                                                    format!("{:.1} MB", a.size as f32 / (1024.0 * 1024.0))
-                                                } else if a.size >= 1024 {
-                                                    format!("{:.1} KB", a.size as f32 / 1024.0)
-                                                } else {
-                                                    format!("{} B", a.size)
-                                                };
-                                                let lbl = format!("{} ({sz_s})", a.name);
-                                                if compact_button(ui, &lbl, t, false)
-                                                    .on_hover_text(&a.download_url)
-                                                    .clicked()
-                                                {
-                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                        a.download_url.clone(),
-                                                    ));
-                                                }
+                                        ui.add_space(6.0);
+                                        for plat in crate::download::Platform::ALL_ORDERED {
+                                            let group: Vec<&ReleaseAsset> = rel
+                                                .assets
+                                                .iter()
+                                                .filter(|a| {
+                                                    crate::download::classify_asset(&a.name) == plat
+                                                })
+                                                .collect();
+                                            if group.is_empty() {
+                                                continue;
                                             }
-                                        });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} ({})",
+                                                    plat.label(),
+                                                    group.len()
+                                                ))
+                                                .font(bold(11.5))
+                                                .color(t.fg_muted),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                for a in group {
+                                                    let sz_s = format_bytes(a.size);
+                                                    let lbl = format!("{} ({sz_s})", a.name);
+                                                    if compact_button(ui, &lbl, t, false)
+                                                        .on_hover_text(format!(
+                                                            "点击选择下载目录\n{}",
+                                                            a.download_url
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        pick_asset = Some((
+                                                            a.name.clone(),
+                                                            a.download_url.clone(),
+                                                            a.size,
+                                                            plat,
+                                                        ));
+                                                    }
+                                                }
+                                            });
+                                            ui.add_space(6.0);
+                                        }
                                     }
                                 });
                             ui.add_space(10.0);
@@ -4381,6 +4606,25 @@ impl App {
         }
         if want_refresh {
             self.request_releases();
+        }
+        if want_clear_dl {
+            self.downloads.clear_finished();
+        }
+        if let Some(id) = cancel_dl_id {
+            if let Some(task) = self.downloads.tasks.iter().find(|x| x.id == id) {
+                task.cancelled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if let Some(tag) = toggle_expand_tag {
+            if !self.expanded_releases.remove(&tag) {
+                self.expanded_releases.insert(tag);
+            }
+        }
+        if let Some((name, url, size, plat)) = pick_asset {
+            self.download_pending = Some((name, url, size, plat));
+            self.download_dir_draft = self.state.download.default_dir.clone();
+            self.download_modal_open = true;
         }
     }
 
@@ -5593,6 +5837,7 @@ impl App {
         let mut want_save_profile = false;
         let mut want_toggle_theme = false;
         let mut want_reset_ws = false;
+        let mut want_pick_dir: Option<(FolderPickTarget, String)> = None;
         let mut next_scale: Option<f32> = None;
 
         let win_frame = Frame::new()
@@ -5681,6 +5926,14 @@ impl App {
                                 self.settings_tab == SettingsTab::Translate,
                             ) {
                                 self.settings_tab = SettingsTab::Translate;
+                            }
+                            if nav_item(
+                                ui,
+                                icons::folder,
+                                "下载设置",
+                                self.settings_tab == SettingsTab::Download,
+                            ) {
+                                self.settings_tab = SettingsTab::Download;
                             }
                             if nav_item(
                                 ui,
@@ -6102,6 +6355,210 @@ impl App {
                                                 }
                                             });
                                     }
+                                    SettingsTab::Download => {
+                                        ui.label(
+                                            RichText::new("下载设置")
+                                                .font(bold(15.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("Release 附件默认保存路径、常用预设目录与多线程分片并发设置。")
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                        );
+                                        ui.add_space(12.0);
+
+                                        ui.label(
+                                            RichText::new("默认下载目录")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    TextEdit::singleline(
+                                                        &mut self.state.download.default_dir,
+                                                    )
+                                                    .desired_width(275.0),
+                                                )
+                                                .changed()
+                                            {
+                                                changed = true;
+                                            }
+                                            if compact_button(ui, "浏览…", t, false).clicked() {
+                                                want_pick_dir = Some((
+                                                    FolderPickTarget::SettingsDefault,
+                                                    self.state.download.default_dir.clone(),
+                                                ));
+                                            }
+                                            if compact_button(ui, "重置默认", t, false).clicked()
+                                            {
+                                                self.state.download.default_dir =
+                                                    crate::download::default_download_dir();
+                                                changed = true;
+                                            }
+                                            if compact_button(ui, "打开", t, false).clicked() {
+                                                crate::download::open_folder_select(
+                                                    std::path::Path::new(
+                                                        &self.state.download.default_dir,
+                                                    ),
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(12.0);
+
+                                        ui.label(
+                                            RichText::new("多线程分片并发数（HTTP Range）")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            for n in [1_u8, 4, 8, 12, 16] {
+                                                if chip_button(
+                                                    ui,
+                                                    &format!("{n} 线程"),
+                                                    self.state.download.threads == n,
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.state.download.threads = n;
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(12.0);
+
+                                        ui.label(
+                                            RichText::new("常用目录预设（下载弹窗可直接点选）")
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(6.0);
+                                        let mut rm_idx: Option<usize> = None;
+                                        for (pi, p) in
+                                            self.state.download.presets.iter().enumerate()
+                                        {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("{}：", p.label))
+                                                        .font(bold(12.0))
+                                                        .color(t.fg_default),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&p.path)
+                                                        .font(mono(11.5))
+                                                        .color(t.fg_muted),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if compact_button(ui, "删除", t, false)
+                                                            .clicked()
+                                                        {
+                                                            rm_idx = Some(pi);
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                        if let Some(i) = rm_idx {
+                                            self.state.download.presets.remove(i);
+                                            changed = true;
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.preset_label_draft)
+                                                    .hint_text("预设名，如 D盘")
+                                                    .desired_width(96.0),
+                                            );
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.preset_path_draft)
+                                                    .hint_text("目录路径")
+                                                    .desired_width(210.0),
+                                            );
+                                            if compact_button(ui, "浏览…", t, false).clicked() {
+                                                want_pick_dir = Some((
+                                                    FolderPickTarget::SettingsPreset,
+                                                    self.preset_path_draft.clone(),
+                                                ));
+                                            }
+                                            let can_add = !self.preset_label_draft.trim().is_empty()
+                                                && !self.preset_path_draft.trim().is_empty();
+                                            if primer_button(ui, "添加", t, can_add).clicked()
+                                                && can_add
+                                            {
+                                                self.state.download.presets.push(
+                                                    crate::download::DownloadPreset {
+                                                        label: self
+                                                            .preset_label_draft
+                                                            .trim()
+                                                            .to_string(),
+                                                        path: self
+                                                            .preset_path_draft
+                                                            .trim()
+                                                            .to_string(),
+                                                    },
+                                                );
+                                                self.preset_label_draft.clear();
+                                                self.preset_path_draft.clear();
+                                                changed = true;
+                                            }
+                                        });
+                                        ui.add_space(12.0);
+
+                                        if ui
+                                            .checkbox(
+                                                &mut self.state.download.aria2_enabled,
+                                                "改为推送到本机外部 aria2 RPC（需自行启动 aria2c）",
+                                            )
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                        if self.state.download.aria2_enabled {
+                                            ui.add_space(6.0);
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("RPC 地址:")
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        TextEdit::singleline(
+                                                            &mut self.state.download.aria2_rpc_url,
+                                                        )
+                                                        .desired_width(220.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                                ui.label(
+                                                    RichText::new("Secret:")
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        TextEdit::singleline(
+                                                            &mut self.state.download.aria2_secret,
+                                                        )
+                                                        .password(true)
+                                                        .desired_width(100.0),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            });
+                                        }
+                                    }
                                     SettingsTab::Storage => {
                                         ui.label(
                                             RichText::new("缓存与工作区")
@@ -6182,8 +6639,183 @@ impl App {
             crate::state::save(&self.state);
             self.status = "已重置内置工作区".to_string();
         }
+        if let Some((target, initial)) = want_pick_dir {
+            self.spawn_folder_pick(target, initial);
+        }
         if want_close {
             self.translate_modal_open = false;
+        }
+    }
+
+    fn download_modal(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.download_modal_open {
+            return;
+        }
+        let Some((fname, url, size, plat)) = self.download_pending.clone() else {
+            self.download_modal_open = false;
+            return;
+        };
+
+        modal_backdrop(ctx);
+
+        let mut want_close = false;
+        let mut want_start = false;
+        let mut want_open_settings = false;
+        let mut want_browse = false;
+
+        egui::Window::new("下载发布文件")
+            .id(egui::Id::unique("download_modal"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size(vec2(520.0, 0.0))
+            .frame(
+                Frame::new()
+                    .fill(t.bg_overlay)
+                    .stroke(Stroke::new(1.0, t.border_default))
+                    .corner_radius(10)
+                    .inner_margin(Margin::symmetric(20, 16)),
+            )
+            .title_bar(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("下载发布文件")
+                            .font(bold(16.0))
+                            .color(t.fg_default),
+                    );
+                    ui.add_space(6.0);
+                    let p_lbl = plat.short_label();
+                    let pw = md::text_width(ui.painter(), p_lbl, &prop(11.0)) + 14.0;
+                    let (pr, _) = ui.allocate_exact_size(vec2(pw, 20.0), Sense::hover());
+                    let pp = ui.painter_at(pr);
+                    pp.rect_filled(pr, CornerRadius::same(10), t.accent_muted);
+                    pp.text(pr.center(), Align2::CENTER_CENTER, p_lbl, prop(11.0), t.accent_fg);
+                });
+                ui.add_space(10.0);
+
+                Frame::new()
+                    .fill(t.bg_muted)
+                    .stroke(Stroke::new(1.0, t.border_muted))
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&fname).font(bold(13.5)).color(t.fg_default),
+                            )
+                            .selectable(true)
+                            .wrap(),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(format!("文件大小：{}", format_bytes(size)))
+                                .font(prop(12.0))
+                                .color(t.fg_muted),
+                        )
+                        .on_hover_text(&url);
+                    });
+
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("保存到目录")
+                        .font(bold(12.5))
+                        .color(t.fg_default),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.download_dir_draft)
+                            .desired_width(400.0),
+                    );
+                    if compact_button(ui, "浏览…", t, false).clicked() {
+                        want_browse = true;
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("快速预设：")
+                            .font(prop(11.5))
+                            .color(t.fg_muted),
+                    );
+                    let def_dir = self.state.download.default_dir.clone();
+                    if chip_button(ui, "默认目录", self.download_dir_draft == def_dir, t)
+                        .on_hover_text(&def_dir)
+                        .clicked()
+                    {
+                        self.download_dir_draft = def_dir;
+                    }
+                    for p in &self.state.download.presets {
+                        if chip_button(ui, &p.label, self.download_dir_draft == p.path, t)
+                            .on_hover_text(&p.path)
+                            .clicked()
+                        {
+                            self.download_dir_draft = p.path.clone();
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let mode_txt = if self.state.download.aria2_enabled {
+                        format!("下载方式：推送到本机 aria2（{}）", self.state.download.aria2_rpc_url)
+                    } else {
+                        format!(
+                            "下载方式：内置纯 Rust 多线程分片（{} 线程）",
+                            self.state.download.threads.clamp(1, 16)
+                        )
+                    };
+                    ui.label(RichText::new(mode_txt).font(prop(11.5)).color(t.fg_subtle));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "下载设置…", t, false).clicked() {
+                            want_open_settings = true;
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+                let y = ui.cursor().top();
+                ui.painter().hline(
+                    ui.available_rect_before_wrap().x_range(),
+                    y,
+                    Stroke::new(1.0, t.border_muted),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if compact_button(ui, "浏览器下载", t, false).clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                        want_close = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if primer_button(ui, "下一步", t, true).clicked() {
+                            want_start = true;
+                        }
+                        if primer_button(ui, "取消", t, false).clicked() {
+                            want_close = true;
+                        }
+                    });
+                });
+            });
+
+        if want_browse {
+            let init = self.download_dir_draft.clone();
+            self.spawn_folder_pick(FolderPickTarget::DownloadModal, init);
+        }
+        if want_open_settings {
+            self.download_modal_open = false;
+            self.translate_modal_open = true;
+            self.settings_tab = SettingsTab::Download;
+        }
+        if want_start {
+            let dir = self.download_dir_draft.clone();
+            self.downloads
+                .start(ctx, url, fname.clone(), &dir, size, &self.state.download);
+            self.status = format!("开始下载：{fname}");
+            self.download_modal_open = false;
+        } else if want_close {
+            self.download_modal_open = false;
         }
     }
 
@@ -6369,6 +7001,55 @@ impl App {
                                     .color(t.fg_muted),
                             );
                         }
+                        if self.downloads.has_active() {
+                            let active_cnt = self
+                                .downloads
+                                .tasks
+                                .iter()
+                                .filter(|x| {
+                                    matches!(
+                                        x.snapshot().3,
+                                        crate::download::DownloadStatus::Starting
+                                            | crate::download::DownloadStatus::Running
+                                    )
+                                })
+                                .count();
+                            let pct = self
+                                .downloads
+                                .tasks
+                                .iter()
+                                .find_map(|x| {
+                                    let (dl, tot, _, st, _) = x.snapshot();
+                                    if matches!(
+                                        st,
+                                        crate::download::DownloadStatus::Starting
+                                            | crate::download::DownloadStatus::Running
+                                    ) {
+                                        Some(if tot > 0 {
+                                            (dl as f32 / tot as f32 * 100.0).min(100.0) as u32
+                                        } else {
+                                            0
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if compact_button(
+                                ui,
+                                &format!("下载中 ({active_cnt}) · {pct}%"),
+                                t,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.detail_view = DetailView::Releases;
+                                self.state
+                                    .layout
+                                    .current_root_mut()
+                                    .ensure_panel_focused(crate::dock::PanelKind::Detail);
+                            }
+                        }
                     });
                 });
             });
@@ -6423,9 +7104,12 @@ impl eframe::App for App {
             || self.gists_loading
             || self.orgs_loading
             || self.profile_saving
+            || self.branches_loading
+            || self.releases_loading
+            || self.downloads.has_active()
         {
             self.ctx
-                .request_repaint_after(Duration::from_millis(200));
+                .request_repaint_after(Duration::from_millis(150));
         }
 
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
@@ -6440,6 +7124,8 @@ impl eframe::App for App {
                 self.workspace_save_open = false;
             } else if self.profile_menu_open {
                 self.profile_menu_open = false;
+            } else if self.download_modal_open {
+                self.download_modal_open = false;
             } else if self.translate_modal_open {
                 self.translate_modal_open = false;
             } else if self.new_issue_open {
@@ -6529,6 +7215,7 @@ impl eframe::App for App {
 
         self.new_issue_modal(ui.ctx(), &t);
         self.translate_modal(ui.ctx(), &t);
+        self.download_modal(ui.ctx(), &t);
         self.workspace_save_modal(ui.ctx(), &t);
         self.workspace_menu(ui.ctx(), &t);
         self.branch_menu(ui.ctx(), &t);
@@ -7683,5 +8370,17 @@ fn draw_contrib_activity(
                     ui.add_space(4.0);
                 }
             });
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }

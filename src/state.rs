@@ -17,6 +17,7 @@ pub struct State {
     pub layout: crate::dock::WorkspaceState,
     pub ui_scale: Option<f32>,
     pub default_tab: Option<String>,
+    pub download: crate::download::DownloadConfig,
 }
 
 pub fn avatar_cache_path() -> Option<std::path::PathBuf> {
@@ -115,6 +116,16 @@ pub fn load() -> State {
             .get("default_tab")
             .and_then(|x| x.as_str())
             .map(|s| s.to_string()),
+        download: {
+            let mut dc: crate::download::DownloadConfig = v
+                .get("download")
+                .and_then(|x| serde_json::from_value(x.clone()).ok())
+                .unwrap_or_default();
+            if dc.default_dir.trim().is_empty() {
+                dc.default_dir = crate::download::default_download_dir();
+            }
+            dc
+        },
     }
 }
 
@@ -136,6 +147,7 @@ pub fn save(state: &State) {
         "layout": state.layout,
         "ui_scale": state.ui_scale,
         "default_tab": state.default_tab,
+        "download": state.download,
     });
     let _ = std::fs::write(&p, v.to_string());
 }

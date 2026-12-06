@@ -11,6 +11,7 @@ mod app;
 mod cache;
 mod diff;
 mod dock;
+mod download;
 mod icons;
 mod img;
 mod md;
