@@ -255,7 +255,54 @@ pub struct OrgItem {
     pub name: String,
     pub description: String,
     pub avatar_url: String,
+    pub public_repos: u32,
+    pub followers: u32,
+    pub role: Option<String>,
     pub repos: Vec<PinnedRepo>,
+}
+
+#[derive(Clone, Debug)]
+pub struct OrgMember {
+    pub login: String,
+    pub avatar_url: String,
+    pub html_url: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct OrgRepoItem {
+    pub name: String,
+    pub name_with_owner: String,
+    pub description: String,
+    pub is_private: bool,
+    pub is_archived: bool,
+    pub is_fork: bool,
+    pub stars: u32,
+    pub forks: u32,
+    pub open_issues: u32,
+    pub updated_at: String,
+    pub lang: Option<(String, String)>,
+    pub topics: Vec<String>,
+    pub license: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct OrgDetail {
+    pub login: String,
+    pub name: String,
+    pub description: String,
+    pub avatar_url: String,
+    pub html_url: String,
+    pub blog: String,
+    pub location: String,
+    pub email: String,
+    pub twitter: String,
+    pub is_verified: bool,
+    pub public_repos: u32,
+    pub followers: u32,
+    pub created_at: String,
+    pub readme: Option<String>,
+    pub repos: Vec<OrgRepoItem>,
+    pub members: Vec<OrgMember>,
 }
 
 #[derive(Clone, Debug)]

@@ -80,10 +80,9 @@ fn setup_fonts(ctx: &egui::Context) {
     }
     timing::mark("字体：Roboto Bold + Roboto Mono 已读");
 
-    // 中文兜底：常规/等宽优先静态微软雅黑（清晰 400 字重），避免可变字体 NotoSansSC-VF 默认 100 极细发虚
+    // 中文兜底：常规/等宽优先静态微软雅黑（清晰 400 字重），回退等线；移除可变字体 NotoSansSC-VF（避免 100 极细发虚）
     if let Some(f) = load_first(&[
         r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
         r"C:\Windows\Fonts\Deng.ttf",
     ]) {
         fonts.font_data.insert("cjk".to_owned(), f);
@@ -91,10 +90,11 @@ fn setup_fonts(ctx: &egui::Context) {
             fonts.families.entry(fam).or_default().push("cjk".to_owned());
         }
     }
+    // 粗体中文：使用静态 Dengb.ttf（等线 Bold），避免 msyhbd.ttc 在无 hinting 的 ab_glyph 下出现笔画断裂/错乱
     if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
-        r"C:\Windows\Fonts\Deng.ttf",
+        r"C:\Windows\Fonts\Dengb.ttf",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
     ]) {
         fonts.font_data.insert("cjk_bold".to_owned(), f);
         fonts
@@ -103,7 +103,7 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .push("cjk_bold".to_owned());
     }
-    timing::mark("字体：Noto Sans SC / 雅黑已读");
+    timing::mark("字体：雅黑 / 等线 Bold 已读");
 
     // Emoji 与符号兜底，消除 □ 方块
     if let Some(f) = load_first(&[r"C:\Windows\Fonts\seguiemj.ttf"]) {
@@ -338,6 +338,23 @@ fn selftest() {
                 names,
                 t.elapsed().as_millis()
             );
+            if let Some(first_org) = orgs.first() {
+                let td = Instant::now();
+                match c.org_detail(&first_org.login) {
+                    Ok(od) => println!(
+                        "组织详情正常：{} repos={} members={} readme={} 耗时={} ms",
+                        od.login,
+                        od.repos.len(),
+                        od.members.len(),
+                        od.readme.is_some(),
+                        td.elapsed().as_millis()
+                    ),
+                    Err(e) => {
+                        eprintln!("组织详情失败：{e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
         Err(e) => {
             eprintln!("组织接口失败：{e}");

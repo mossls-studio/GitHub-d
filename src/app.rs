@@ -133,6 +133,10 @@ pub enum Msg {
     StarsData(Result<Vec<StarredRepo>, String>),
     GistsData(Result<Vec<GistItem>, String>),
     OrgsData(Result<Vec<OrgItem>, String>),
+    OrgDetailData {
+        login: String,
+        res: Result<OrgDetail, String>,
+    },
     ProfileSaved(Result<(), String>),
 }
 
@@ -146,8 +150,23 @@ enum ProfileTab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum OrgSubTab {
+    Overview,
+    Repos,
+    People,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OrgRepoSort {
+    Pushed,
+    Stars,
+    Name,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
     Profile,
+    Orgs,
     Appearance,
     Translate,
     Download,
@@ -264,6 +283,14 @@ pub struct App {
     selected_gist_file: Option<(String, String)>,
     orgs: Vec<OrgItem>,
     orgs_loading: bool,
+    active_org: Option<String>,
+    org_detail: Option<OrgDetail>,
+    org_detail_loading: bool,
+    org_detail_err: Option<String>,
+    org_sub_tab: OrgSubTab,
+    org_repo_filter: String,
+    org_repo_lang: String,
+    org_repo_sort: OrgRepoSort,
 
     edit_name: String,
     edit_bio: String,
@@ -504,6 +531,14 @@ impl App {
             selected_gist_file: None,
             orgs: Vec::new(),
             orgs_loading: false,
+            active_org: None,
+            org_detail: None,
+            org_detail_loading: false,
+            org_detail_err: None,
+            org_sub_tab: OrgSubTab::Overview,
+            org_repo_filter: String::new(),
+            org_repo_lang: String::new(),
+            org_repo_sort: OrgRepoSort::Pushed,
             edit_name: String::new(),
             edit_bio: String::new(),
             edit_company: String::new(),
@@ -1319,6 +1354,20 @@ impl App {
                     Err(e) => self.profile_error = Some(e),
                 }
             }
+            Msg::OrgDetailData { login, res } => {
+                if self.active_org.as_deref() == Some(login.as_str()) {
+                    self.org_detail_loading = false;
+                    match res {
+                        Ok(d) => {
+                            self.org_detail_err = None;
+                            self.org_detail = Some(d);
+                        }
+                        Err(e) => {
+                            self.org_detail_err = Some(e);
+                        }
+                    }
+                }
+            }
             Msg::ProfileSaved(res) => {
                 self.profile_saving = false;
                 match res {
@@ -2089,6 +2138,43 @@ impl App {
         std::thread::spawn(move || {
             let res = client.viewer_orgs(&login);
             let _ = tx.send(Msg::OrgsData(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_org(&mut self, org_login: &str) {
+        let login = org_login.trim().to_string();
+        if login.is_empty() {
+            return;
+        }
+        self.active_org = Some(login.clone());
+        self.org_sub_tab = OrgSubTab::Overview;
+        self.org_repo_filter.clear();
+        self.org_repo_lang.clear();
+        self.org_repo_sort = OrgRepoSort::Pushed;
+        self.org_detail = None;
+        self.org_detail_err = None;
+        self.state
+            .layout
+            .current_root_mut()
+            .ensure_panel_focused(crate::dock::PanelKind::Profile);
+        self.request_org_detail(&login);
+    }
+
+    fn request_org_detail(&mut self, org_login: &str) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let login = org_login.trim().to_string();
+        if login.is_empty() {
+            return;
+        }
+        self.org_detail_loading = true;
+        self.org_detail_err = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.org_detail(&login);
+            let _ = tx.send(Msg::OrgDetailData { login, res });
             ctx.request_repaint();
         });
     }
@@ -3403,9 +3489,14 @@ impl App {
     }
 
     fn profile_panel(&mut self, ui: &mut Ui, t: &Theme) {
+        if self.active_org.is_some() {
+            self.draw_org_home_view(ui, t);
+            return;
+        }
         let mut want_tab: Option<ProfileTab> = None;
         let mut want_refresh = false;
         let mut open_repo: Option<String> = None;
+        let mut want_open_org: Option<String> = None;
         let mut open_edit_settings = false;
 
         let repo_count = self
@@ -3514,7 +3605,7 @@ impl App {
                                                 164.0,
                                                 t,
                                                 &mut open_edit_settings,
-                                                &mut want_tab,
+                                                &mut want_open_org,
                                             );
                                         },
                                     );
@@ -3538,7 +3629,7 @@ impl App {
                                     72.0,
                                     t,
                                     &mut open_edit_settings,
-                                    &mut want_tab,
+                                    &mut want_open_org,
                                 );
                                 ui.add_space(16.0);
                                 draw_profile_main(ui, &p, t, &mut open_repo);
@@ -3757,14 +3848,35 @@ impl App {
                                                 } else {
                                                     format!("{} (@{})", o.name, o.login)
                                                 };
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(title)
-                                                            .font(bold(13.5))
-                                                            .color(t.fg_default),
-                                                    )
-                                                    .selectable(true),
-                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if link_button(ui, &title, 13.5, t).clicked() {
+                                                        want_open_org = Some(o.login.clone());
+                                                    }
+                                                    if let Some(role) = &o.role {
+                                                        let role_cn = match role.as_str() {
+                                                            "admin" => "所有者",
+                                                            "member" => "成员",
+                                                            other => other,
+                                                        };
+                                                        tag_badge(ui, role_cn, t.accent_fg, t.accent_muted);
+                                                    }
+                                                    if o.public_repos > 0 {
+                                                        tag_badge(
+                                                            ui,
+                                                            &format!("{} 个公开仓库", o.public_repos),
+                                                            t.fg_muted,
+                                                            t.bg_neutral_muted,
+                                                        );
+                                                    }
+                                                    if o.followers > 0 {
+                                                        tag_badge(
+                                                            ui,
+                                                            &format!("{} 关注者", o.followers),
+                                                            t.fg_muted,
+                                                            t.bg_neutral_muted,
+                                                        );
+                                                    }
+                                                });
                                                 if !o.description.is_empty() {
                                                     ui.add(
                                                         egui::Label::new(
@@ -3776,6 +3888,18 @@ impl App {
                                                         .wrap(),
                                                     );
                                                 }
+                                                ui.add_space(4.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if compact_button(ui, "进入组织主页", t, true).clicked() {
+                                                        want_open_org = Some(o.login.clone());
+                                                    }
+                                                    if compact_button(ui, "组织设置 ↗", t, false).clicked() {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                                            "https://github.com/organizations/{}/settings/profile",
+                                                            o.login
+                                                        )));
+                                                    }
+                                                });
                                             });
                                         });
                                         if !o.repos.is_empty() {
@@ -3829,12 +3953,874 @@ impl App {
         if let Some(full) = open_repo {
             self.open_external_repo(&full);
         }
+        if let Some(org_login) = want_open_org {
+            self.open_org(&org_login);
+        }
         if open_edit_settings {
             self.translate_modal_open = true;
             self.settings_tab = SettingsTab::Profile;
             if self.profile.is_none() && !self.profile_loading {
                 self.request_profile();
             }
+        }
+    }
+
+    fn draw_org_home_view(&mut self, ui: &mut Ui, t: &Theme) {
+        let Some(org_login) = self.active_org.clone() else {
+            return;
+        };
+
+        let mut want_back = false;
+        let mut want_refresh = false;
+        let mut open_repo: Option<String> = None;
+
+        Frame::new()
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if compact_button(ui, "← 返回个人中心", t, false).clicked() {
+                        want_back = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!("组织 · @{org_login}"))
+                            .font(bold(13.5))
+                            .color(t.fg_default),
+                    );
+                    if self.org_detail_loading {
+                        let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::hover());
+                        icons::dots(&ui.painter_at(r), r.center(), 4.5, t.fg_muted);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_button(ui, "组织设置 ↗", t, false).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
+                                "https://github.com/organizations/{org_login}/settings/profile"
+                            )));
+                        }
+                        if compact_button(ui, "网页打开 ↗", t, false).clicked() {
+                            let url = self
+                                .org_detail
+                                .as_ref()
+                                .map(|o| o.html_url.clone())
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or_else(|| format!("https://github.com/{org_login}"));
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                        if compact_button(ui, "刷新", t, false).clicked() {
+                            want_refresh = true;
+                        }
+                    });
+                });
+            });
+
+        let y = ui.cursor().top();
+        ui.painter().hline(
+            ui.available_rect_before_wrap().x_range(),
+            y,
+            Stroke::new(1.0, t.border_default),
+        );
+
+        if let Some(err) = &self.org_detail_err {
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(err).font(prop(12.5)).color(t.danger));
+                });
+        }
+
+        let Some(org) = self.org_detail.clone() else {
+            Frame::new()
+                .inner_margin(Margin::symmetric(16, 16))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(if self.org_detail_loading {
+                            "正在加载组织主页…"
+                        } else {
+                            "暂无组织详情，请点击右上角「刷新」重试。"
+                        })
+                        .font(prop(13.0))
+                        .color(t.fg_muted),
+                    );
+                });
+            if want_back {
+                self.active_org = None;
+            }
+            if want_refresh {
+                self.request_org_detail(&org_login);
+            }
+            return;
+        };
+
+        // 预先翻译组织简介、README 与各仓库描述，避免在 ScrollArea 内与 &mut self.images 产生借用冲突
+        let tr_org_desc = if org.description.trim().is_empty() {
+            None
+        } else {
+            self.lookup_or_queue_tr(&org.description)
+        };
+        let tr_org_readme = org
+            .readme
+            .as_deref()
+            .and_then(|r| self.lookup_or_queue_tr(r));
+        let bilingual = self.state.translate.bilingual;
+        let tr_repo_descs: Vec<Option<String>> = org
+            .repos
+            .iter()
+            .map(|r| {
+                if r.description.trim().is_empty() {
+                    None
+                } else {
+                    self.lookup_or_queue_tr(&r.description)
+                }
+            })
+            .collect();
+
+        // 统计仓库语言分布（按出现次数降序）
+        let mut lang_counts: Vec<(String, String, usize)> = Vec::new();
+        for r in &org.repos {
+            if let Some((lname, lcol)) = &r.lang {
+                if let Some(entry) = lang_counts.iter_mut().find(|x| x.0 == *lname) {
+                    entry.2 += 1;
+                } else {
+                    lang_counts.push((lname.clone(), lcol.clone(), 1));
+                }
+            }
+        }
+        lang_counts.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+
+        ScrollArea::vertical()
+            .id_salt("org_home_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        // 1. 组织头部卡片
+                        Frame::new()
+                            .fill(t.bg_muted)
+                            .stroke(Stroke::new(1.0, t.border_default))
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    let (r, _) = ui.allocate_exact_size(
+                                        vec2(64.0, 64.0),
+                                        Sense::hover(),
+                                    );
+                                    if !org.avatar_url.is_empty() {
+                                        if let crate::img::ImgRef::Ready { tex, .. } =
+                                            self.images.get_or_load(ui.ctx(), &org.avatar_url)
+                                        {
+                                            egui::Image::new((tex.id(), vec2(64.0, 64.0)))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .paint_at(ui, r);
+                                        } else {
+                                            avatar(
+                                                &ui.painter_at(r),
+                                                r.center(),
+                                                32.0,
+                                                &org.login,
+                                                t,
+                                            );
+                                        }
+                                    } else {
+                                        avatar(
+                                            &ui.painter_at(r),
+                                            r.center(),
+                                            32.0,
+                                            &org.login,
+                                            t,
+                                        );
+                                    }
+                                    ui.add_space(14.0);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&org.name)
+                                                        .font(bold(18.0))
+                                                        .color(t.fg_default),
+                                                )
+                                                .selectable(true),
+                                            );
+                                            if !org.name.eq_ignore_ascii_case(&org.login) {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("@{}", org.login))
+                                                            .font(prop(13.0))
+                                                            .color(t.fg_muted),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                            if org.is_verified {
+                                                tag_badge(ui, "已验证", t.success, t.success_muted);
+                                            }
+                                        });
+                                        let show_desc = tr_org_desc
+                                            .as_deref()
+                                            .unwrap_or(org.description.as_str());
+                                        if !show_desc.trim().is_empty() {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(show_desc)
+                                                        .font(prop(13.0))
+                                                        .color(t.fg_muted),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                        }
+                                        ui.add_space(8.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
+                                            ui.label(
+                                                RichText::new(format!("{} 关注者", org.followers))
+                                                    .font(prop(12.0))
+                                                    .color(t.fg_muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} 个公开仓库",
+                                                    org.public_repos
+                                                ))
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                            );
+                                            if !org.location.is_empty() {
+                                                ui.label(
+                                                    RichText::new(format!("位置：{}", org.location))
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                );
+                                            }
+                                            if !org.blog.is_empty() {
+                                                let url = if org.blog.starts_with("http") {
+                                                    org.blog.clone()
+                                                } else {
+                                                    format!("https://{}", org.blog)
+                                                };
+                                                if link_button(ui, &org.blog, 12.0, t).clicked() {
+                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                                                }
+                                            }
+                                            if !org.email.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&org.email)
+                                                            .font(prop(12.0))
+                                                            .color(t.fg_muted),
+                                                    )
+                                                    .selectable(true),
+                                                );
+                                            }
+                                            if !org.twitter.is_empty() {
+                                                ui.label(
+                                                    RichText::new(format!("@{}", org.twitter))
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                );
+                                            }
+                                            if org.created_at.len() >= 10 {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "创建于 {}",
+                                                        &org.created_at[..10]
+                                                    ))
+                                                    .font(prop(12.0))
+                                                    .color(t.fg_subtle),
+                                                );
+                                            }
+                                        });
+                                    });
+                                });
+                            });
+
+                        ui.add_space(12.0);
+                        // 2. 子标签页：概述 / 仓库 / 成员
+                        let repos_tab_lbl = format!("仓库 ({})", org.repos.len());
+                        let people_tab_lbl = format!("成员 ({})", org.members.len());
+                        ui.horizontal_wrapped(|ui| {
+                            if chip_button(ui, "概述", self.org_sub_tab == OrgSubTab::Overview, t)
+                                .clicked()
+                            {
+                                self.org_sub_tab = OrgSubTab::Overview;
+                            }
+                            if chip_button(
+                                ui,
+                                &repos_tab_lbl,
+                                self.org_sub_tab == OrgSubTab::Repos,
+                                t,
+                            )
+                            .clicked()
+                            {
+                                self.org_sub_tab = OrgSubTab::Repos;
+                            }
+                            if chip_button(
+                                ui,
+                                &people_tab_lbl,
+                                self.org_sub_tab == OrgSubTab::People,
+                                t,
+                            )
+                            .clicked()
+                            {
+                                self.org_sub_tab = OrgSubTab::People;
+                            }
+                        });
+                        ui.add_space(12.0);
+
+                        match self.org_sub_tab {
+                            OrgSubTab::Overview => {
+                                // 组织 profile README
+                                if let Some(readme) = &org.readme {
+                                    Frame::new()
+                                        .fill(t.bg_muted)
+                                        .stroke(Stroke::new(1.0, t.border_default))
+                                        .corner_radius(6)
+                                        .inner_margin(Margin::symmetric(14, 12))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(".github / profile / README.md")
+                                                    .font(mono(11.5))
+                                                    .color(t.fg_muted),
+                                            );
+                                            ui.add_space(8.0);
+                                            let dot_gh = ".github";
+                                            let main_br = "main";
+                                            let mut md_ctx = md::MdContext {
+                                                repo_base: Some((&org.login, dot_gh, main_br)),
+                                                images: Some(&mut self.images),
+                                                dark: t.mode == Mode::Dark,
+                                                hard_breaks: false,
+                                            };
+                                            if let Some(tr) = &tr_org_readme {
+                                                md::render_with(ui, tr, t, &mut md_ctx);
+                                                if bilingual {
+                                                    ui.add_space(8.0);
+                                                    ui.collapsing("查看 README 原文", |ui| {
+                                                        md::render_with(ui, readme, t, &mut md_ctx);
+                                                    });
+                                                }
+                                            } else {
+                                                md::render_with(ui, readme, t, &mut md_ctx);
+                                            }
+                                        });
+                                    ui.add_space(14.0);
+                                }
+
+                                // 热门 / 最近活跃仓库（双列卡片，最多 6 个）
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("近期活跃仓库")
+                                            .font(bold(14.0))
+                                            .color(t.fg_default),
+                                    );
+                                    if org.repos.len() > 6 {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if link_button(
+                                                    ui,
+                                                    &format!("查看全部 {} 个仓库 →", org.repos.len()),
+                                                    12.5,
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.org_sub_tab = OrgSubTab::Repos;
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_space(8.0);
+
+                                if org.repos.is_empty() {
+                                    ui.label(
+                                        RichText::new("暂无公开仓库")
+                                            .font(prop(12.5))
+                                            .color(t.fg_muted),
+                                    );
+                                } else {
+                                    let top_n = org.repos.len().min(6);
+                                    let avail_w = ui.available_width();
+                                    let cols = if avail_w >= 620.0 { 2 } else { 1 };
+                                    let card_w = if cols == 2 {
+                                        (avail_w - 10.0) * 0.5
+                                    } else {
+                                        avail_w
+                                    };
+                                    for chunk_start in (0..top_n).step_by(cols) {
+                                        ui.horizontal_top(|ui| {
+                                            for idx in chunk_start..(chunk_start + cols).min(top_n) {
+                                                let r = &org.repos[idx];
+                                                let desc = tr_repo_descs[idx]
+                                                    .as_deref()
+                                                    .unwrap_or(r.description.as_str());
+                                                let pinned = PinnedRepo {
+                                                    name_with_owner: r.name_with_owner.clone(),
+                                                    description: desc.to_string(),
+                                                    is_private: r.is_private,
+                                                    stars: r.stars,
+                                                    lang: r.lang.clone(),
+                                                };
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(card_w, 0.0),
+                                                    Layout::top_down(Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(card_w);
+                                                        draw_pinned_card(
+                                                            ui,
+                                                            &pinned,
+                                                            None,
+                                                            card_w,
+                                                            t,
+                                                            &mut open_repo,
+                                                        );
+                                                    },
+                                                );
+                                                if cols == 2 && idx == chunk_start {
+                                                    ui.add_space(10.0);
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(8.0);
+                                    }
+                                }
+
+                                // 常用语言统计
+                                if !lang_counts.is_empty() {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("常用语言")
+                                            .font(bold(14.0))
+                                            .color(t.fg_default),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                        for (lname, lcol, cnt) in lang_counts.iter().take(8) {
+                                            let lbl = format!("{lname} ({cnt})");
+                                            if chip_button(ui, &lbl, false, t).clicked() {
+                                                self.org_repo_lang = lname.clone();
+                                                self.org_sub_tab = OrgSubTab::Repos;
+                                            }
+                                            let _ = lcol;
+                                        }
+                                    });
+                                }
+
+                                // 成员预览
+                                if !org.members.is_empty() {
+                                    ui.add_space(14.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("公开成员")
+                                                .font(bold(14.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if link_button(
+                                                    ui,
+                                                    &format!(
+                                                        "查看全部 {} 位成员 →",
+                                                        org.members.len()
+                                                    ),
+                                                    12.0,
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.org_sub_tab = OrgSubTab::People;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                        for m in org.members.iter().take(16) {
+                                            let (rect, resp) = ui.allocate_exact_size(
+                                                vec2(32.0, 32.0),
+                                                Sense::click(),
+                                            );
+                                            if !m.avatar_url.is_empty() {
+                                                if let crate::img::ImgRef::Ready { tex, .. } =
+                                                    self.images.get_or_load(ui.ctx(), &m.avatar_url)
+                                                {
+                                                    egui::Image::new((tex.id(), vec2(32.0, 32.0)))
+                                                        .corner_radius(CornerRadius::same(16))
+                                                        .paint_at(ui, rect);
+                                                } else {
+                                                    avatar(
+                                                        &ui.painter_at(rect),
+                                                        rect.center(),
+                                                        16.0,
+                                                        &m.login,
+                                                        t,
+                                                    );
+                                                }
+                                            } else {
+                                                avatar(
+                                                    &ui.painter_at(rect),
+                                                    rect.center(),
+                                                    16.0,
+                                                    &m.login,
+                                                    t,
+                                                );
+                                            }
+                                            if resp.hovered() {
+                                                ui.painter().circle_stroke(
+                                                    rect.center(),
+                                                    16.0,
+                                                    Stroke::new(1.5, t.accent_emphasis),
+                                                );
+                                            }
+                                            resp.clone().on_hover_text(&m.login);
+                                            if resp.clicked() {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                    &m.html_url,
+                                                ));
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            OrgSubTab::Repos => {
+                                // 搜索 + 排序工具条
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        TextEdit::singleline(&mut self.org_repo_filter)
+                                            .hint_text("筛选仓库名 / 描述 / 主题…")
+                                            .desired_width(240.0),
+                                    );
+                                    ui.add_space(8.0);
+                                    for (lbl, s) in [
+                                        ("最近更新", OrgRepoSort::Pushed),
+                                        ("星标最多", OrgRepoSort::Stars),
+                                        ("名称", OrgRepoSort::Name),
+                                    ] {
+                                        if chip_button(ui, lbl, self.org_repo_sort == s, t)
+                                            .clicked()
+                                        {
+                                            self.org_repo_sort = s;
+                                        }
+                                    }
+                                });
+                                // 语言筛选胶囊
+                                if !lang_counts.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if chip_button(
+                                            ui,
+                                            "全部语言",
+                                            self.org_repo_lang.is_empty(),
+                                            t,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.org_repo_lang.clear();
+                                        }
+                                        for (lname, _, cnt) in &lang_counts {
+                                            let lbl = format!("{lname} ({cnt})");
+                                            if chip_button(
+                                                ui,
+                                                &lbl,
+                                                self.org_repo_lang == *lname,
+                                                t,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.org_repo_lang = lname.clone();
+                                            }
+                                        }
+                                    });
+                                }
+                                ui.add_space(10.0);
+
+                                let kw = self.org_repo_filter.trim().to_lowercase();
+                                let mut indices: Vec<usize> = (0..org.repos.len())
+                                    .filter(|&i| {
+                                        let r = &org.repos[i];
+                                        if !self.org_repo_lang.is_empty() {
+                                            let matches_lang = r
+                                                .lang
+                                                .as_ref()
+                                                .is_some_and(|(l, _)| *l == self.org_repo_lang);
+                                            if !matches_lang {
+                                                return false;
+                                            }
+                                        }
+                                        if kw.is_empty() {
+                                            return true;
+                                        }
+                                        let desc = tr_repo_descs[i]
+                                            .as_deref()
+                                            .unwrap_or(r.description.as_str());
+                                        r.name.to_lowercase().contains(&kw)
+                                            || r.description.to_lowercase().contains(&kw)
+                                            || desc.to_lowercase().contains(&kw)
+                                            || r.topics.iter().any(|tp| tp.to_lowercase().contains(&kw))
+                                    })
+                                    .collect();
+
+                                match self.org_repo_sort {
+                                    OrgRepoSort::Pushed => {}
+                                    OrgRepoSort::Stars => {
+                                        indices.sort_by(|&a, &b| {
+                                            org.repos[b].stars.cmp(&org.repos[a].stars)
+                                        });
+                                    }
+                                    OrgRepoSort::Name => {
+                                        indices.sort_by(|&a, &b| {
+                                            org.repos[a]
+                                                .name
+                                                .to_lowercase()
+                                                .cmp(&org.repos[b].name.to_lowercase())
+                                        });
+                                    }
+                                }
+
+                                if indices.is_empty() {
+                                    ui.label(
+                                        RichText::new("没有匹配的仓库")
+                                            .font(prop(12.5))
+                                            .color(t.fg_muted),
+                                    );
+                                } else {
+                                    for i in indices {
+                                        let r = &org.repos[i];
+                                        let desc = tr_repo_descs[i]
+                                            .as_deref()
+                                            .unwrap_or(r.description.as_str());
+                                        Frame::new()
+                                            .fill(t.bg_muted)
+                                            .stroke(Stroke::new(1.0, t.border_default))
+                                            .corner_radius(6)
+                                            .inner_margin(Margin::symmetric(12, 10))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    if link_button(ui, &r.name, 14.0, t).clicked() {
+                                                        open_repo = Some(r.name_with_owner.clone());
+                                                    }
+                                                    tag_badge(
+                                                        ui,
+                                                        if r.is_private { "私有" } else { "公开" },
+                                                        t.fg_muted,
+                                                        t.bg_neutral_muted,
+                                                    );
+                                                    if r.is_archived {
+                                                        tag_badge(
+                                                            ui,
+                                                            "已归档",
+                                                            t.attention,
+                                                            t.attention_muted,
+                                                        );
+                                                    }
+                                                    if r.is_fork {
+                                                        tag_badge(
+                                                            ui,
+                                                            "Fork",
+                                                            t.fg_muted,
+                                                            t.bg_neutral_muted,
+                                                        );
+                                                    }
+                                                });
+                                                if !desc.trim().is_empty() {
+                                                    ui.add_space(3.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(desc)
+                                                                .font(prop(12.5))
+                                                                .color(t.fg_muted),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                }
+                                                if !r.topics.is_empty() {
+                                                    ui.add_space(5.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for tp in r.topics.iter().take(6) {
+                                                            tag_badge(
+                                                                ui,
+                                                                tp,
+                                                                t.accent_fg,
+                                                                t.accent_muted,
+                                                            );
+                                                        }
+                                                    });
+                                                }
+                                                ui.add_space(6.0);
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing =
+                                                        vec2(12.0, 4.0);
+                                                    if let Some((lname, lcol)) = &r.lang {
+                                                        let (dr, _) = ui.allocate_exact_size(
+                                                            vec2(10.0, 14.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        ui.painter().circle_filled(
+                                                            dr.center(),
+                                                            4.5,
+                                                            crate::theme::hex(lcol),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(lname)
+                                                                .font(prop(11.5))
+                                                                .color(t.fg_muted),
+                                                        );
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(format!("★ {}", r.stars))
+                                                            .font(prop(11.5))
+                                                            .color(t.fg_muted),
+                                                    );
+                                                    if r.forks > 0 {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Fork {}",
+                                                                r.forks
+                                                            ))
+                                                            .font(prop(11.5))
+                                                            .color(t.fg_muted),
+                                                        );
+                                                    }
+                                                    if r.open_issues > 0 {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "Issue {}",
+                                                                r.open_issues
+                                                            ))
+                                                            .font(prop(11.5))
+                                                            .color(t.fg_muted),
+                                                        );
+                                                    }
+                                                    if !r.license.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(&r.license)
+                                                                .font(prop(11.5))
+                                                                .color(t.fg_muted),
+                                                        );
+                                                    }
+                                                    if !r.updated_at.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "更新于 {}",
+                                                                crate::model::rel_time(
+                                                                    &r.updated_at
+                                                                )
+                                                            ))
+                                                            .font(prop(11.5))
+                                                            .color(t.fg_subtle),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        ui.add_space(8.0);
+                                    }
+                                }
+                            }
+                            OrgSubTab::People => {
+                                if org.members.is_empty() {
+                                    ui.label(
+                                        RichText::new("暂无公开成员（私密成员需 token 具备 read:org 权限）")
+                                            .font(prop(12.5))
+                                            .color(t.fg_muted),
+                                    );
+                                } else {
+                                    for m in &org.members {
+                                        Frame::new()
+                                            .fill(t.bg_muted)
+                                            .stroke(Stroke::new(1.0, t.border_default))
+                                            .corner_radius(6)
+                                            .inner_margin(Margin::symmetric(12, 8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let (r, _) = ui.allocate_exact_size(
+                                                        vec2(32.0, 32.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    if !m.avatar_url.is_empty() {
+                                                        if let crate::img::ImgRef::Ready {
+                                                            tex,
+                                                            ..
+                                                        } = self
+                                                            .images
+                                                            .get_or_load(ui.ctx(), &m.avatar_url)
+                                                        {
+                                                            egui::Image::new((
+                                                                tex.id(),
+                                                                vec2(32.0, 32.0),
+                                                            ))
+                                                            .corner_radius(CornerRadius::same(16))
+                                                            .paint_at(ui, r);
+                                                        } else {
+                                                            avatar(
+                                                                &ui.painter_at(r),
+                                                                r.center(),
+                                                                16.0,
+                                                                &m.login,
+                                                                t,
+                                                            );
+                                                        }
+                                                    } else {
+                                                        avatar(
+                                                            &ui.painter_at(r),
+                                                            r.center(),
+                                                            16.0,
+                                                            &m.login,
+                                                            t,
+                                                        );
+                                                    }
+                                                    ui.add_space(10.0);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("@{}", m.login))
+                                                                .font(bold(13.0))
+                                                                .color(t.fg_default),
+                                                        )
+                                                        .selectable(true),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if compact_button(
+                                                                ui,
+                                                                "网页查看 ↗",
+                                                                t,
+                                                                false,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                ui.ctx().open_url(
+                                                                    egui::OpenUrl::new_tab(
+                                                                        &m.html_url,
+                                                                    ),
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if want_back {
+            self.active_org = None;
+        }
+        if want_refresh {
+            self.request_org_detail(&org_login);
+        }
+        if let Some(full) = open_repo {
+            self.open_external_repo(&full);
         }
     }
 
@@ -5831,6 +6817,7 @@ impl App {
             self.profile_menu_open = false;
         }
         if let Some(tb) = want_profile_tab {
+            self.active_org = None;
             self.profile_tab = tb;
             self.state
                 .layout
@@ -5880,6 +6867,8 @@ impl App {
         let mut want_save_profile = false;
         let mut want_toggle_theme = false;
         let mut want_reset_ws = false;
+        let mut want_refresh_orgs = false;
+        let mut want_open_org: Option<String> = None;
         let mut want_pick_dir: Option<(FolderPickTarget, String)> = None;
         let mut next_scale: Option<f32> = None;
 
@@ -5952,6 +6941,17 @@ impl App {
                                 self.settings_tab = SettingsTab::Profile;
                                 if self.profile.is_none() && !self.profile_loading {
                                     self.request_profile();
+                                }
+                            }
+                            if nav_item(
+                                ui,
+                                icons::org,
+                                "组织管理",
+                                self.settings_tab == SettingsTab::Orgs,
+                            ) {
+                                self.settings_tab = SettingsTab::Orgs;
+                                if self.orgs.is_empty() && !self.orgs_loading {
+                                    want_refresh_orgs = true;
                                 }
                             }
                             if nav_item(
@@ -6071,6 +7071,210 @@ impl App {
                                             && !self.profile_saving
                                         {
                                             want_save_profile = true;
+                                        }
+                                    }
+                                    SettingsTab::Orgs => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("组织 (Organizations)")
+                                                    .font(bold(15.0))
+                                                    .color(t.fg_default),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if compact_button(ui, "网页管理 ↗", t, false)
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                            "https://github.com/settings/organizations",
+                                                        ));
+                                                    }
+                                                    if compact_button(ui, "新建组织 ↗", t, false)
+                                                        .clicked()
+                                                    {
+                                                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                            "https://github.com/organizations/plan",
+                                                        ));
+                                                    }
+                                                    if compact_button(
+                                                        ui,
+                                                        if self.orgs_loading {
+                                                            "刷新中…"
+                                                        } else {
+                                                            "刷新"
+                                                        },
+                                                        t,
+                                                        false,
+                                                    )
+                                                    .clicked()
+                                                        && !self.orgs_loading
+                                                    {
+                                                        want_refresh_orgs = true;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new("管理你所属的 GitHub 组织；点击「打开主页」可在客户端内直接浏览组织主页与仓库。私有组织及退出/权限变更需 token 具备 read:org / admin:org 权限或前往网页端操作。")
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
+                                        );
+                                        ui.add_space(10.0);
+                                        if self.orgs.is_empty() {
+                                            if self.orgs_loading {
+                                                ui.label(
+                                                    RichText::new("正在加载所属组织…")
+                                                        .font(prop(12.5))
+                                                        .color(t.fg_muted),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new("暂未获取到公开所属组织")
+                                                        .font(prop(12.5))
+                                                        .color(t.fg_muted),
+                                                );
+                                            }
+                                        } else {
+                                            let org_list = self.orgs.clone();
+                                            for o in &org_list {
+                                                Frame::new()
+                                                    .fill(t.bg_muted)
+                                                    .stroke(Stroke::new(1.0, t.border_default))
+                                                    .corner_radius(6)
+                                                    .inner_margin(Margin::symmetric(10, 8))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            let (r, _) = ui.allocate_exact_size(
+                                                                vec2(36.0, 36.0),
+                                                                Sense::hover(),
+                                                            );
+                                                            if !o.avatar_url.is_empty() {
+                                                                if let crate::img::ImgRef::Ready {
+                                                                    tex,
+                                                                    ..
+                                                                } = self
+                                                                    .images
+                                                                    .get_or_load(ui.ctx(), &o.avatar_url)
+                                                                {
+                                                                    egui::Image::new((
+                                                                        tex.id(),
+                                                                        vec2(36.0, 36.0),
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(6),
+                                                                    )
+                                                                    .paint_at(ui, r);
+                                                                } else {
+                                                                    avatar(
+                                                                        &ui.painter_at(r),
+                                                                        r.center(),
+                                                                        18.0,
+                                                                        &o.login,
+                                                                        t,
+                                                                    );
+                                                                }
+                                                            } else {
+                                                                avatar(
+                                                                    &ui.painter_at(r),
+                                                                    r.center(),
+                                                                    18.0,
+                                                                    &o.login,
+                                                                    t,
+                                                                );
+                                                            }
+                                                            ui.add_space(8.0);
+                                                            ui.vertical(|ui| {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    let title = if o.name.is_empty()
+                                                                        || o.name == o.login
+                                                                    {
+                                                                        o.login.clone()
+                                                                    } else {
+                                                                        format!(
+                                                                            "{} (@{})",
+                                                                            o.name, o.login
+                                                                        )
+                                                                    };
+                                                                    ui.label(
+                                                                        RichText::new(title)
+                                                                            .font(bold(13.0))
+                                                                            .color(t.fg_default),
+                                                                    );
+                                                                    let role_badge = match o
+                                                                        .role
+                                                                        .as_deref()
+                                                                    {
+                                                                        Some("admin") => "所有者",
+                                                                        Some("member") => "成员",
+                                                                        _ => "公开成员",
+                                                                    };
+                                                                    tag_badge(
+                                                                        ui,
+                                                                        role_badge,
+                                                                        t.accent_fg,
+                                                                        t.accent_muted,
+                                                                    );
+                                                                    tag_badge(
+                                                                        ui,
+                                                                        &format!(
+                                                                            "{} 个仓库",
+                                                                            o.public_repos
+                                                                        ),
+                                                                        t.fg_muted,
+                                                                        t.bg_neutral_muted,
+                                                                    );
+                                                                });
+                                                                if !o.description.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            &o.description,
+                                                                        )
+                                                                        .font(prop(11.5))
+                                                                        .color(t.fg_muted),
+                                                                    );
+                                                                }
+                                                            });
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(
+                                                                    Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    if compact_button(
+                                                                        ui,
+                                                                        "网页设置 ↗",
+                                                                        t,
+                                                                        false,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        ui.ctx().open_url(
+                                                                            egui::OpenUrl::new_tab(
+                                                                                format!(
+                                                                                    "https://github.com/organizations/{}/settings/profile",
+                                                                                    o.login
+                                                                                ),
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                    if compact_button(
+                                                                        ui,
+                                                                        "打开主页",
+                                                                        t,
+                                                                        true,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        want_open_org =
+                                                                            Some(o.login.clone());
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    });
+                                                ui.add_space(6.0);
+                                            }
                                         }
                                     }
                                     SettingsTab::Appearance => {
@@ -6685,6 +7889,13 @@ impl App {
         if let Some((target, initial)) = want_pick_dir {
             self.spawn_folder_pick(target, initial);
         }
+        if want_refresh_orgs {
+            self.request_orgs();
+        }
+        if let Some(org_login) = want_open_org {
+            self.translate_modal_open = false;
+            self.open_org(&org_login);
+        }
         if want_close {
             self.translate_modal_open = false;
         }
@@ -7146,6 +8357,7 @@ impl eframe::App for App {
             || self.stars_loading
             || self.gists_loading
             || self.orgs_loading
+            || self.org_detail_loading
             || self.profile_saving
             || self.branches_loading
             || self.releases_loading
@@ -7789,7 +9001,7 @@ fn draw_profile_sidebar(
     avatar_sz: f32,
     t: &Theme,
     open_edit_settings: &mut bool,
-    want_tab: &mut Option<ProfileTab>,
+    want_open_org: &mut Option<String>,
 ) {
     let (r, _) = ui.allocate_exact_size(vec2(avatar_sz, avatar_sz), Sense::hover());
     if let Some(tex) = avatar_tex {
@@ -7938,7 +9150,7 @@ fn draw_profile_sidebar(
                 };
                 resp.clone().on_hover_text(tip);
                 if resp.clicked() {
-                    *want_tab = Some(ProfileTab::Orgs);
+                    *want_open_org = Some(o.login.clone());
                 }
             }
         });
@@ -8414,6 +9626,35 @@ fn draw_contrib_activity(
                 }
             });
     }
+}
+
+fn tag_badge(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) {
+    Frame::new()
+        .fill(bg)
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).font(prop(11.0)).color(fg));
+        });
+}
+
+fn link_button(ui: &mut Ui, text: &str, size: f32, t: &Theme) -> egui::Response {
+    let font = bold(size);
+    let w = md::text_width(ui.painter(), text, &font) + 8.0;
+    let h = size + 8.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), t.accent_muted);
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        text,
+        font,
+        t.accent_fg,
+    );
+    resp
 }
 
 fn format_bytes(bytes: u64) -> String {

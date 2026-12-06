@@ -1505,6 +1505,20 @@ impl Client {
             .map_err(|e| format!("响应解析失败：{e}"))
     }
 
+    fn rest_get_raw(&self, url: &str) -> Option<String> {
+        let resp = self
+            .agent
+            .get(url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github.raw+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+            .ok()?;
+        let text = resp.into_string().ok()?;
+        if text.trim().is_empty() { None } else { Some(text) }
+    }
+
     /// 所属组织列表（优先走公开 `/users/{login}/orgs` 以兼容无 `read:org` scope 的 token，再尽力合并 `/user/orgs`）
     pub fn viewer_orgs(&self, login: &str) -> Result<Vec<OrgItem>, String> {
         let resolved_login = if login.trim().is_empty() {
@@ -1551,13 +1565,38 @@ impl Client {
         }
 
         let mut out = Vec::new();
-        for o in raw_orgs.into_iter().take(10) {
+        for o in raw_orgs.into_iter().take(15) {
             let org_login = gs(&o, &["login"]);
             if org_login.is_empty() {
                 continue;
             }
-            let avatar_url = gs(&o, &["avatar_url"]);
-            let description = gs(&o, &["description"]);
+            let detail_url = format!("https://api.github.com/orgs/{org_login}");
+            let detail = self.rest_get_json(&detail_url).ok();
+            let pick_str = |k: &str| -> String {
+                detail
+                    .as_ref()
+                    .map(|d| gs(d, &[k]))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| gs(&o, &[k]))
+            };
+            let avatar_url = pick_str("avatar_url");
+            let description = pick_str("description");
+            let name = {
+                let n = pick_str("name");
+                if n.is_empty() { org_login.clone() } else { n }
+            };
+            let public_repos = detail.as_ref().map(|d| gu(d, &["public_repos"]) as u32).unwrap_or(0);
+            let followers = detail.as_ref().map(|d| gu(d, &["followers"]) as u32).unwrap_or(0);
+
+            // 尽力获取当前用户在组织中的角色（需 read:org；无权限时静默为 None）
+            let role = self
+                .rest_get_json(&format!(
+                    "https://api.github.com/user/memberships/orgs/{org_login}"
+                ))
+                .ok()
+                .map(|m| gs(&m, &["role"]))
+                .filter(|r| !r.is_empty());
+
             let repos_url =
                 format!("https://api.github.com/orgs/{org_login}/repos?sort=pushed&per_page=6");
             let repos = match self.rest_get_json(&repos_url) {
@@ -1572,7 +1611,8 @@ impl Client {
                         let lang = if lang_name.is_empty() {
                             None
                         } else {
-                            Some((lang_name, "#8b949e".to_string()))
+                            let col = lang_color(&lang_name).to_string();
+                            Some((lang_name, col))
                         };
                         Some(PinnedRepo {
                             name_with_owner: full,
@@ -1588,14 +1628,149 @@ impl Client {
                 _ => Vec::new(),
             };
             out.push(OrgItem {
-                login: org_login.clone(),
-                name: org_login,
+                login: org_login,
+                name,
                 description,
                 avatar_url,
+                public_repos,
+                followers,
+                role,
                 repos,
             });
         }
         Ok(out)
+    }
+
+    /// 组织主页详情（资料 + 全量仓库 + 成员 + 组织 profile README）
+    pub fn org_detail(&self, org_login: &str) -> Result<OrgDetail, String> {
+        let login_clean = org_login.trim();
+        if login_clean.is_empty() {
+            return Err("组织名不能为空".to_string());
+        }
+        let info = self.rest_get_json(&format!("https://api.github.com/orgs/{login_clean}"))?;
+        let login = {
+            let l = gs(&info, &["login"]);
+            if l.is_empty() { login_clean.to_string() } else { l }
+        };
+        let name = {
+            let n = gs(&info, &["name"]);
+            if n.is_empty() { login.clone() } else { n }
+        };
+        let html_url = {
+            let u = gs(&info, &["html_url"]);
+            if u.is_empty() { format!("https://github.com/{login}") } else { u }
+        };
+
+        let repos_url = format!("https://api.github.com/orgs/{login}/repos?sort=pushed&per_page=100");
+        let repos = match self.rest_get_json(&repos_url) {
+            Ok(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|r| {
+                    let full = gs(&r, &["full_name"]);
+                    if full.is_empty() {
+                        return None;
+                    }
+                    let rname = {
+                        let n = gs(&r, &["name"]);
+                        if n.is_empty() { full.clone() } else { n }
+                    };
+                    let lang_name = gs(&r, &["language"]);
+                    let lang = if lang_name.is_empty() {
+                        None
+                    } else {
+                        let col = lang_color(&lang_name).to_string();
+                        Some((lang_name, col))
+                    };
+                    let topics = get(&r, &["topics"])
+                        .and_then(|x| x.as_array())
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let license = {
+                        let spdx = gs(&r, &["license", "spdx_id"]);
+                        if !spdx.is_empty() && spdx != "NOASSERTION" {
+                            spdx
+                        } else {
+                            gs(&r, &["license", "name"])
+                        }
+                    };
+                    let updated_at = {
+                        let p = gs(&r, &["pushed_at"]);
+                        if p.is_empty() { gs(&r, &["updated_at"]) } else { p }
+                    };
+                    Some(OrgRepoItem {
+                        name: rname,
+                        name_with_owner: full,
+                        description: gs(&r, &["description"]),
+                        is_private: get(&r, &["private"]).and_then(|x| x.as_bool()).unwrap_or(false),
+                        is_archived: get(&r, &["archived"]).and_then(|x| x.as_bool()).unwrap_or(false),
+                        is_fork: get(&r, &["fork"]).and_then(|x| x.as_bool()).unwrap_or(false),
+                        stars: gu(&r, &["stargazers_count"]) as u32,
+                        forks: gu(&r, &["forks_count"]) as u32,
+                        open_issues: gu(&r, &["open_issues_count"]) as u32,
+                        updated_at,
+                        lang,
+                        topics,
+                        license,
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let mut members: Vec<OrgMember> = Vec::new();
+        for url in [
+            format!("https://api.github.com/orgs/{login}/public_members?per_page=30"),
+            format!("https://api.github.com/orgs/{login}/members?per_page=30"),
+        ] {
+            if let Ok(Value::Array(arr)) = self.rest_get_json(&url) {
+                for m in arr {
+                    let ml = gs(&m, &["login"]);
+                    if ml.is_empty()
+                        || members.iter().any(|x| x.login.eq_ignore_ascii_case(&ml))
+                    {
+                        continue;
+                    }
+                    let html = {
+                        let h = gs(&m, &["html_url"]);
+                        if h.is_empty() { format!("https://github.com/{ml}") } else { h }
+                    };
+                    members.push(OrgMember {
+                        login: ml,
+                        avatar_url: gs(&m, &["avatar_url"]),
+                        html_url: html,
+                    });
+                }
+            }
+        }
+
+        let readme = self.rest_get_raw(&format!(
+            "https://api.github.com/repos/{login}/.github/contents/profile/README.md"
+        ));
+
+        Ok(OrgDetail {
+            login,
+            name,
+            description: gs(&info, &["description"]),
+            avatar_url: gs(&info, &["avatar_url"]),
+            html_url,
+            blog: gs(&info, &["blog"]),
+            location: gs(&info, &["location"]),
+            email: gs(&info, &["email"]),
+            twitter: gs(&info, &["twitter_username"]),
+            is_verified: get(&info, &["is_verified"])
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
+            public_repos: gu(&info, &["public_repos"]) as u32,
+            followers: gu(&info, &["followers"]) as u32,
+            created_at: gs(&info, &["created_at"]),
+            readme,
+            repos,
+            members,
+        })
     }
 
     /// 更新当前 GitHub 账号个人资料（PATCH /user）
@@ -1718,5 +1893,28 @@ impl Client {
                 })
             })
             .collect())
+    }
+}
+
+fn lang_color(lang: &str) -> &'static str {
+    match lang {
+        "Rust" => "#dea584",
+        "JavaScript" => "#f1e05a",
+        "TypeScript" => "#3178c6",
+        "Python" => "#3572A5",
+        "C" => "#555555",
+        "C++" => "#f34b7d",
+        "Go" => "#00ADD8",
+        "HTML" => "#e34c26",
+        "CSS" => "#563d7c",
+        "Shell" => "#89e051",
+        "Vue" => "#41b883",
+        "C#" => "#178600",
+        "Java" => "#b07219",
+        "Kotlin" => "#A97BFF",
+        "Swift" => "#F05138",
+        "PowerShell" => "#012456",
+        "Batchfile" => "#C1F12E",
+        _ => "#8b949e",
     }
 }
