@@ -103,6 +103,30 @@ pub struct PrFile {
     pub patch: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct Notification {
+    pub id: String,
+    pub repo: String,
+    pub title: String,
+    pub subject_type: String,
+    pub number: Option<u64>,
+    pub reason: String,
+    pub unread: bool,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub repo: String,
+    pub kind: ItemKind,
+    pub number: u64,
+    pub title: String,
+    pub state: State,
+    pub author: String,
+    pub updated_at: String,
+    pub comment_count: u32,
+}
+
 /// ISO8601（`2026-12-05T18:14:00Z`）→ Unix 秒
 fn parse_iso(s: &str) -> Option<i64> {
     if s.len() < 19 {

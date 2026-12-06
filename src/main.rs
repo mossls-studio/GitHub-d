@@ -216,6 +216,26 @@ fn selftest() {
         }
     }
 
+    let t = Instant::now();
+    match c.search_issues("repo:rust-lang/rust is:open") {
+        Ok((total, hits)) => println!(
+            "全局搜索：总命中={} 返回={} 耗时={} ms",
+            total,
+            hits.len(),
+            t.elapsed().as_millis()
+        ),
+        Err(e) => {
+            eprintln!("全局搜索失败：{e}");
+            std::process::exit(1);
+        }
+    }
+
+    let t = Instant::now();
+    match c.notifications(false) {
+        Ok(list) => println!("通知：未读={} 耗时={} ms", list.len(), t.elapsed().as_millis()),
+        Err(e) => println!("通知跳过/提示：{e}"),
+    }
+
     println!("数据层自检通过");
 }
 

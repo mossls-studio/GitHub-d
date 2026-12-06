@@ -90,6 +90,28 @@ query($owner: String!, $name: String!, $states: [PullRequestState!], $after: Str
   }
 }"#;
 
+const Q_SEARCH: &str = r#"
+query($q: String!) {
+  search(query: $q, type: ISSUE, first: 40) {
+    issueCount
+    nodes {
+      __typename
+      ... on Issue {
+        number title state updatedAt
+        author { login }
+        comments { totalCount }
+        repository { nameWithOwner }
+      }
+      ... on PullRequest {
+        number title state isDraft updatedAt
+        author { login }
+        comments { totalCount }
+        repository { nameWithOwner }
+      }
+    }
+  }
+}"#;
+
 const Q_DETAIL: &str = r#"
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -711,5 +733,114 @@ impl Client {
             files,
             etag: new_etag,
         })
+    }
+
+    /// 跨仓全局搜索 issue / PR（GraphQL search）
+    pub fn search_issues(&self, query: &str) -> Result<(u64, Vec<SearchHit>), String> {
+        let data = self.post(Q_SEARCH, json!({ "q": query }))?;
+        let total = gu(&data, &["search", "issueCount"]);
+        let nodes = get(&data, &["search", "nodes"])
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut hits = Vec::with_capacity(nodes.len());
+        for n in &nodes {
+            let repo = gs(n, &["repository", "nameWithOwner"]);
+            let number = gu(n, &["number"]);
+            if repo.is_empty() || number == 0 {
+                continue;
+            }
+            let is_pr = gs(n, &["__typename"]) == "PullRequest";
+            let raw = gs(n, &["state"]);
+            let draft = get(n, &["isDraft"]).and_then(|x| x.as_bool()).unwrap_or(false);
+            let state = if is_pr && draft {
+                State::Draft
+            } else if is_pr && raw == "MERGED" {
+                State::Merged
+            } else if raw == "CLOSED" {
+                State::Closed
+            } else {
+                State::Open
+            };
+            hits.push(SearchHit {
+                repo,
+                kind: if is_pr {
+                    ItemKind::PullRequest
+                } else {
+                    ItemKind::Issue
+                },
+                number,
+                title: gs(n, &["title"]),
+                state,
+                author: author(n),
+                updated_at: gs(n, &["updatedAt"]),
+                comment_count: gu(n, &["comments", "totalCount"]) as u32,
+            });
+        }
+        Ok((total, hits))
+    }
+
+    /// REST 拉取通知收件箱
+    pub fn notifications(&self, all: bool) -> Result<Vec<Notification>, String> {
+        let url = format!("https://api.github.com/notifications?per_page=50&all={all}");
+        let resp = match self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Status(403, _)) => {
+                return Err("当前凭据缺少 notifications 权限（需在 GitHub token 中勾选 notifications）".to_string());
+            }
+            Err(e) => return Err(format!("拉取通知失败：{e}")),
+        };
+
+        let arr: Vec<Value> = resp
+            .into_json()
+            .map_err(|e| format!("通知解析失败：{e}"))?;
+
+        let out = arr
+            .iter()
+            .map(|v| {
+                let subj_url = gs(v, &["subject", "url"]);
+                let number = subj_url
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok());
+                Notification {
+                    id: gs(v, &["id"]),
+                    repo: gs(v, &["repository", "full_name"]),
+                    title: gs(v, &["subject", "title"]),
+                    subject_type: gs(v, &["subject", "type"]),
+                    number,
+                    reason: gs(v, &["reason"]),
+                    unread: get(v, &["unread"]).and_then(|x| x.as_bool()).unwrap_or(false),
+                    updated_at: gs(v, &["updated_at"]),
+                }
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// 标为已读（PATCH /notifications/threads/{id}）
+    pub fn mark_thread_read(&self, thread_id: &str) -> Result<(), String> {
+        let url = format!("https://api.github.com/notifications/threads/{thread_id}");
+        match self
+            .agent
+            .patch(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+        {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!("标为已读失败：{e}")),
+        }
     }
 }

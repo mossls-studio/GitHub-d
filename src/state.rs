@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 pub struct State {
     pub last_repo: Option<String>,
     pub dark: Option<bool>,
+    pub recent_repos: Vec<String>,
 }
 
 fn path() -> Option<std::path::PathBuf> {
@@ -36,6 +37,18 @@ pub fn load() -> State {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string()),
         dark: v.get("dark").and_then(|x| x.as_bool()),
+        recent_repos: v
+            .get("recent_repos")
+            .and_then(|x| x.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .take(12)
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -49,6 +62,7 @@ pub fn save(state: &State) {
     let v = json!({
         "last_repo": state.last_repo,
         "dark": state.dark,
+        "recent_repos": state.recent_repos,
     });
     let _ = std::fs::write(&p, v.to_string());
 }

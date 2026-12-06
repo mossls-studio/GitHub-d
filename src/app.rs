@@ -55,6 +55,26 @@ pub enum Msg {
         res: Result<crate::api::PrFilesResp, String>,
         ms: u128,
     },
+    Notifications {
+        res: Result<Vec<Notification>, String>,
+        ms: u128,
+    },
+    MarkedRead {
+        id: String,
+        res: Result<(), String>,
+    },
+    Search {
+        seq: u64,
+        res: Result<(u64, Vec<SearchHit>), String>,
+        ms: u128,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MainView {
+    Repo,
+    Notifications,
+    Search,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,6 +131,21 @@ pub struct App {
     pr_files_error: Option<String>,
     pr_files_seq: u64,
     diff: crate::diff::DiffState,
+
+    view: MainView,
+    jump_input: String,
+    focus_jump: bool,
+    notifications: Vec<Notification>,
+    notif_loading: bool,
+    notif_error: Option<String>,
+    notif_show_all: bool,
+
+    search_query: String,
+    search_hits: Vec<SearchHit>,
+    search_total: u64,
+    search_loading: bool,
+    search_error: Option<String>,
+    search_seq: u64,
 
     status: String,
     last_ms: Option<u128>,
@@ -191,6 +226,19 @@ impl App {
             pr_files_error: None,
             pr_files_seq: 0,
             diff: crate::diff::DiffState::default(),
+            view: MainView::Repo,
+            jump_input: String::new(),
+            focus_jump: false,
+            notifications: Vec::new(),
+            notif_loading: false,
+            notif_error: None,
+            notif_show_all: false,
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            search_total: 0,
+            search_loading: false,
+            search_error: None,
+            search_seq: 0,
             status: "正在读取本机凭据…".to_string(),
             last_ms: None,
             state,
@@ -255,6 +303,7 @@ impl App {
                 self.client = Some(client);
                 self.status = "已取得凭据，正在拉仓库列表…".to_string();
                 crate::timing::mark("token 已取得（界面收到）");
+                self.request_notifications();
             }
             Msg::Token(Err(e)) => {
                 self.repos_loading = false;
@@ -279,6 +328,15 @@ impl App {
                             .and_then(|i| self.repos.get(i))
                             .map(|r| r.name_with_owner.clone());
                         self.repos = repos;
+                        for recent in self.state.recent_repos.clone().into_iter().rev() {
+                            if !self
+                                .repos
+                                .iter()
+                                .any(|r| r.name_with_owner.eq_ignore_ascii_case(&recent))
+                            {
+                                self.force_select(&recent);
+                            }
+                        }
                         if !self.repos.is_empty() {
                             if let Some(prev) = prev_full {
                                 let idx = self
@@ -472,6 +530,56 @@ impl App {
                     }
                 }
             }
+            Msg::Notifications { res, ms } => {
+                self.notif_loading = false;
+                match res {
+                    Ok(list) => {
+                        self.notif_error = None;
+                        self.notifications = list;
+                    }
+                    Err(e) => {
+                        self.notif_error = Some(e);
+                    }
+                }
+                if self.view == MainView::Notifications {
+                    self.last_ms = Some(ms);
+                }
+            }
+            Msg::MarkedRead { id, res } => match res {
+                Ok(()) => {
+                    for n in &mut self.notifications {
+                        if n.id == id {
+                            n.unread = false;
+                        }
+                    }
+                    if !self.notif_show_all {
+                        self.notifications.retain(|n| n.unread);
+                    }
+                    self.status = "已标为已读".to_string();
+                }
+                Err(e) => {
+                    self.status = e;
+                }
+            },
+            Msg::Search { seq, res, ms } => {
+                if seq != self.search_seq {
+                    return;
+                }
+                self.search_loading = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok((total, hits)) => {
+                        self.search_error = None;
+                        self.search_total = total;
+                        self.search_hits = hits;
+                        self.status = format!("全局搜索命中 {} 条 · {} ms", total, ms);
+                    }
+                    Err(e) => {
+                        self.search_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
         }
     }
 
@@ -608,6 +716,148 @@ impl App {
             {
                 self.request_pr_files(n);
             }
+        }
+    }
+
+    fn request_notifications(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.notif_loading = true;
+        self.notif_error = None;
+        let all = self.notif_show_all;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.notifications(all);
+            let _ = tx.send(Msg::Notifications {
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_mark_read(&mut self, id: String) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.mark_thread_read(&id);
+            let _ = tx.send(Msg::MarkedRead { id, res });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_search(&mut self) {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.search_loading = true;
+        self.search_error = None;
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.search_issues(&q);
+            let _ = tx.send(Msg::Search {
+                seq,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn parse_repo_input(raw: &str) -> Option<String> {
+        let s = raw.trim();
+        let path = s
+            .strip_prefix("https://github.com/")
+            .or_else(|| s.strip_prefix("http://github.com/"))
+            .or_else(|| s.strip_prefix("github.com/"))
+            .unwrap_or(s)
+            .trim_matches('/');
+        let mut parts = path.split('/');
+        let owner = parts.next()?.trim();
+        let name = parts.next()?.trim().trim_end_matches(".git");
+        if owner.is_empty() || name.is_empty() || owner.contains(' ') || name.contains(' ') {
+            return None;
+        }
+        Some(format!("{owner}/{name}"))
+    }
+
+    fn open_external_repo(&mut self, full: &str) {
+        let idx = self.force_select(full);
+        let canonical = self.repos[idx].name_with_owner.clone();
+        self.view = MainView::Repo;
+        self.selected_repo = None;
+        self.select_repo(idx);
+
+        self.state
+            .recent_repos
+            .retain(|r| !r.eq_ignore_ascii_case(&canonical));
+        self.state.recent_repos.insert(0, canonical);
+        self.state.recent_repos.truncate(12);
+        crate::state::save(&self.state);
+    }
+
+    fn open_repo_and_item(&mut self, repo: &str, number: u64) {
+        self.open_external_repo(repo);
+        self.open_item(number);
+    }
+
+    fn current_item_url(&self) -> Option<String> {
+        let repo = self
+            .selected_repo
+            .and_then(|i| self.repos.get(i))
+            .map(|r| r.name_with_owner.as_str())?;
+        let num = self.selected_item?;
+        let seg = match self
+            .detail
+            .as_ref()
+            .map(|d| d.kind)
+            .or_else(|| {
+                self.items
+                    .items
+                    .iter()
+                    .find(|it| it.number == num)
+                    .map(|it| it.kind)
+            })
+            .unwrap_or(ItemKind::Issue)
+        {
+            ItemKind::PullRequest => "pull",
+            ItemKind::Issue => "issues",
+        };
+        Some(format!("https://github.com/{repo}/{seg}/{num}"))
+    }
+
+    fn step_selection(&mut self, delta: isize) {
+        let numbers: Vec<u64> = self
+            .visible_items()
+            .into_iter()
+            .map(|it| it.number)
+            .collect();
+        if numbers.is_empty() {
+            return;
+        }
+        let next = match self
+            .selected_item
+            .and_then(|cur| numbers.iter().position(|&n| n == cur))
+        {
+            Some(pos) => {
+                let target = (pos as isize + delta).clamp(0, numbers.len() as isize - 1) as usize;
+                numbers[target]
+            }
+            None => numbers[0],
+        };
+        if self.selected_item != Some(next) {
+            self.open_item(next);
         }
     }
 
@@ -851,6 +1101,10 @@ impl App {
     fn header(&mut self, ui: &mut Ui, t: &Theme) {
         let mut want_refresh = false;
         let mut want_theme = false;
+        let mut want_view: Option<MainView> = None;
+        let mut want_jump: Option<String> = None;
+
+        let unread_count = self.notifications.iter().filter(|n| n.unread).count();
 
         egui::Panel::top("header")
             .exact_size(52.0)
@@ -870,15 +1124,40 @@ impl App {
                             .color(t.fg_default),
                     );
 
-                    if let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) {
-                        ui.label(RichText::new("/").color(t.fg_subtle));
-                        ui.label(RichText::new(&repo.owner).color(t.fg_muted));
-                        ui.label(RichText::new("/").color(t.fg_subtle));
-                        ui.label(
-                            RichText::new(&repo.name)
-                                .font(bold(14.0))
-                                .color(t.fg_default),
-                        );
+                    ui.add_space(6.0);
+                    if chip_button(ui, "仓库", self.view == MainView::Repo, t).clicked() {
+                        want_view = Some(MainView::Repo);
+                    }
+                    let notif_label = if unread_count > 0 {
+                        format!("通知 ({unread_count})")
+                    } else {
+                        "通知".to_string()
+                    };
+                    if chip_button(ui, &notif_label, self.view == MainView::Notifications, t)
+                        .clicked()
+                    {
+                        want_view = Some(MainView::Notifications);
+                    }
+                    if chip_button(ui, "全局搜", self.view == MainView::Search, t).clicked() {
+                        want_view = Some(MainView::Search);
+                    }
+
+                    ui.add_space(4.0);
+                    let jump_resp = ui.add(
+                        TextEdit::singleline(&mut self.jump_input)
+                            .hint_text("直达 owner/repo (Ctrl+K)")
+                            .desired_width(165.0),
+                    );
+                    if self.focus_jump {
+                        jump_resp.request_focus();
+                        self.focus_jump = false;
+                    }
+                    if jump_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        if let Some(full) = Self::parse_repo_input(&self.jump_input) {
+                            want_jump = Some(full);
+                        } else if !self.jump_input.trim().is_empty() {
+                            self.status = "请输入 owner/repo 或 GitHub 仓库链接".to_string();
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -900,8 +1179,8 @@ impl App {
                         }
                         ui.add(
                             TextEdit::singleline(&mut self.item_filter)
-                                .hint_text("筛选标题 / 作者 / 标签 / #号")
-                                .desired_width(240.0),
+                                .hint_text("筛选标题 / 作者 / #号")
+                                .desired_width(175.0),
                         );
                         let (r, _) =
                             ui.allocate_exact_size(vec2(18.0, 24.0), Sense::hover());
@@ -910,11 +1189,27 @@ impl App {
                 });
             });
 
+        if let Some(v) = want_view {
+            self.view = v;
+            self.detail_wide = false;
+            if v == MainView::Notifications && self.notifications.is_empty() && !self.notif_loading
+            {
+                self.request_notifications();
+            }
+        }
+        if let Some(full) = want_jump {
+            self.jump_input.clear();
+            self.open_external_repo(&full);
+        }
         if want_theme {
             self.toggle_theme();
         }
         if want_refresh {
-            self.refresh_all();
+            match self.view {
+                MainView::Repo => self.refresh_all(),
+                MainView::Notifications => self.request_notifications(),
+                MainView::Search => self.request_search(),
+            }
         }
     }
 
@@ -1182,6 +1477,298 @@ impl App {
         }
     }
 
+    fn notifications_panel(&mut self, ui: &mut Ui, t: &Theme) {
+        let mut want_toggle_all = false;
+        let mut want_refresh = false;
+        let mut open_target: Option<(String, Option<u64>)> = None;
+        let mut mark_id: Option<String> = None;
+
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("通知收件箱")
+                                .font(bold(16.0))
+                                .color(t.fg_default),
+                        );
+                        ui.add_space(10.0);
+                        if chip_button(ui, "仅未读", !self.notif_show_all, t).clicked()
+                            && self.notif_show_all
+                        {
+                            want_toggle_all = true;
+                        }
+                        if chip_button(ui, "全部", self.notif_show_all, t).clicked()
+                            && !self.notif_show_all
+                        {
+                            want_toggle_all = true;
+                        }
+                        if primer_button(ui, "刷新", t, false).clicked() {
+                            want_refresh = true;
+                        }
+                        if self.notif_loading {
+                            ui.add_space(6.0);
+                            let (r, _) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
+                            icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
+                        }
+                    });
+                });
+
+            let y = ui.cursor().top();
+            let xr = ui.available_rect_before_wrap().x_range();
+            ui.painter()
+                .hline(xr, y, Stroke::new(1.0, t.border_default));
+
+            if let Some(err) = &self.notif_error {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
+                });
+                return;
+            }
+
+            if self.notifications.is_empty() && !self.notif_loading {
+                empty_state(ui, t, "没有通知", "切换「全部」或按右上角刷新看看");
+                return;
+            }
+
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for n in &self.notifications {
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 58.0),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(rect, 0.0, t.bg_inset);
+                        }
+                        let p = ui.painter_at(rect);
+                        p.hline(
+                            rect.x_range(),
+                            rect.bottom(),
+                            Stroke::new(1.0, t.border_muted),
+                        );
+
+                        if n.unread {
+                            p.circle_filled(pos2(rect.left() + 18.0, rect.top() + 20.0), 4.0, t.accent_fg);
+                        }
+                        p.text(
+                            pos2(rect.left() + 32.0, rect.top() + 18.0),
+                            Align2::LEFT_CENTER,
+                            &n.title,
+                            bold(13.5),
+                            t.fg_default,
+                        );
+                        let num_s = n.number.map(|x| format!("#{x}")).unwrap_or_default();
+                        let sub = format!(
+                            "{} {} · {} · {} · {}",
+                            n.repo,
+                            num_s,
+                            n.subject_type,
+                            n.reason,
+                            rel_time(&n.updated_at)
+                        );
+                        p.text(
+                            pos2(rect.left() + 32.0, rect.top() + 39.0),
+                            Align2::LEFT_CENTER,
+                            &sub,
+                            prop(12.0),
+                            t.fg_muted,
+                        );
+
+                        if n.unread {
+                            let btn_rect = egui::Rect::from_center_size(
+                                pos2(rect.right() - 46.0, rect.center().y),
+                                vec2(64.0, 24.0),
+                            );
+                            let btn_resp = ui.interact(
+                                btn_rect,
+                                ui.scope_id().with(&n.id),
+                                Sense::click(),
+                            );
+                            let bg = if btn_resp.hovered() {
+                                t.btn_bg_hover
+                            } else {
+                                t.btn_bg
+                            };
+                            p.rect_filled(btn_rect, CornerRadius::same(6), bg);
+                            p.rect_stroke(
+                                btn_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0, t.btn_border),
+                                StrokeKind::Inside,
+                            );
+                            p.text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "标已读",
+                                prop(11.5),
+                                t.btn_fg,
+                            );
+                            if btn_resp.clicked() {
+                                mark_id = Some(n.id.clone());
+                            } else if resp.clicked() {
+                                open_target = Some((n.repo.clone(), n.number));
+                            }
+                        } else if resp.clicked() {
+                            open_target = Some((n.repo.clone(), n.number));
+                        }
+                    }
+                });
+        });
+
+        if want_toggle_all {
+            self.notif_show_all = !self.notif_show_all;
+            self.request_notifications();
+        } else if want_refresh {
+            self.request_notifications();
+        }
+        if let Some(id) = mark_id {
+            self.request_mark_read(id);
+        }
+        if let Some((repo, num)) = open_target {
+            if let Some(n) = num {
+                self.open_repo_and_item(&repo, n);
+            } else {
+                self.open_external_repo(&repo);
+            }
+        }
+    }
+
+    fn search_panel(&mut self, ui: &mut Ui, t: &Theme) {
+        let mut want_search = false;
+        let mut open_target: Option<(String, u64)> = None;
+
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            Frame::new()
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut self.search_query)
+                                .hint_text("跨仓搜索：如 is:open author:@me 或 repo:rust-lang/rust ice")
+                                .desired_width((ui.available_width() - 120.0).max(200.0)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            want_search = true;
+                        }
+                        if primer_button(ui, "搜索", t, true).clicked() {
+                            want_search = true;
+                        }
+                        if self.search_loading {
+                            ui.add_space(4.0);
+                            let (r, _) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
+                            icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for (label, q) in [
+                            ("我参与的", "is:open involves:@me"),
+                            ("待我 Review", "is:pr is:open review-requested:@me"),
+                            ("我创建的", "is:open author:@me"),
+                        ] {
+                            if chip_button(ui, label, false, t).clicked() {
+                                self.search_query = q.to_string();
+                                want_search = true;
+                            }
+                        }
+                        if self.search_total > 0 {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("共 {} 条匹配", self.search_total))
+                                    .font(prop(12.0))
+                                    .color(t.fg_muted),
+                            );
+                        }
+                    });
+                });
+
+            let y = ui.cursor().top();
+            let xr = ui.available_rect_before_wrap().x_range();
+            ui.painter()
+                .hline(xr, y, Stroke::new(1.0, t.border_default));
+
+            if let Some(err) = &self.search_error {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(err).font(prop(13.0)).color(t.danger));
+                });
+                return;
+            }
+
+            if self.search_hits.is_empty() && !self.search_loading {
+                empty_state(ui, t, "输入 GitHub 搜索语法回车", "支持跨仓库查找 issue 与 PR，点击结果直接跳转");
+                return;
+            }
+
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show_rows(ui, ITEM_ROW_H, self.search_hits.len(), |ui, range| {
+                    for i in range {
+                        let hit = &self.search_hits[i];
+                        let (rect, resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), ITEM_ROW_H),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(rect, 0.0, t.bg_inset);
+                        }
+                        let p = ui.painter_at(rect);
+                        p.hline(
+                            rect.x_range(),
+                            rect.bottom(),
+                            Stroke::new(1.0, t.border_muted),
+                        );
+                        draw_state_icon(
+                            &p,
+                            pos2(rect.left() + 22.0, rect.top() + 20.0),
+                            7.0,
+                            hit.kind,
+                            hit.state,
+                            t,
+                        );
+                        p.text(
+                            pos2(rect.left() + 38.0, rect.top() + 18.0),
+                            Align2::LEFT_CENTER,
+                            &hit.title,
+                            bold(13.5),
+                            t.fg_default,
+                        );
+                        let sub = format!(
+                            "{}#{} · {} · {} 更新 · {} 评论",
+                            hit.repo,
+                            hit.number,
+                            hit.author,
+                            rel_time(&hit.updated_at),
+                            hit.comment_count
+                        );
+                        p.text(
+                            pos2(rect.left() + 38.0, rect.top() + 39.0),
+                            Align2::LEFT_CENTER,
+                            &sub,
+                            prop(12.0),
+                            t.fg_muted,
+                        );
+                        if resp.clicked() {
+                            open_target = Some((hit.repo.clone(), hit.number));
+                        }
+                    }
+                });
+        });
+
+        if want_search {
+            self.request_search();
+        }
+        if let Some((repo, num)) = open_target {
+            self.open_repo_and_item(&repo, num);
+        }
+    }
+
     fn detail_panel(&mut self, ui: &mut Ui, t: &Theme) {
         if self.detail_wide {
             egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -1248,6 +1835,16 @@ impl App {
                         let wide_label = if self.detail_wide { "还原" } else { "宽屏" };
                         if primer_button(ui, wide_label, t, false).clicked() {
                             want_wide = Some(!self.detail_wide);
+                        }
+                    }
+                    if let Some(url) = self.current_item_url() {
+                        ui.add_space(4.0);
+                        if primer_button(ui, "浏览器", t, false).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                        }
+                        if primer_button(ui, "复制链接", t, false).clicked() {
+                            ui.ctx().copy_text(url);
+                            self.status = "已复制链接到剪贴板".to_string();
                         }
                     }
                     if self.detail_loading || self.pr_files_loading {
@@ -1529,11 +2126,16 @@ impl eframe::App for App {
             || self.items_loading_more
             || self.detail_loading
             || self.pr_files_loading
+            || self.notif_loading
+            || self.search_loading
         {
             self.ctx
                 .request_repaint_after(Duration::from_millis(200));
         }
 
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::K)) {
+            self.focus_jump = true;
+        }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.close_detail();
         }
@@ -1541,7 +2143,37 @@ impl eframe::App for App {
             i.key_pressed(egui::Key::F5)
                 || (i.modifiers.command && i.key_pressed(egui::Key::R))
         }) {
-            self.refresh_all();
+            match self.view {
+                MainView::Repo => self.refresh_all(),
+                MainView::Notifications => self.request_notifications(),
+                MainView::Search => self.request_search(),
+            }
+        }
+        if !ui.ctx().egui_wants_keyboard_input() && self.view == MainView::Repo {
+            let (down, up, open_b, copy_l) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::O),
+                    i.key_pressed(egui::Key::C),
+                )
+            });
+            if down {
+                self.step_selection(1);
+            } else if up {
+                self.step_selection(-1);
+            }
+            if open_b {
+                if let Some(url) = self.current_item_url() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            if copy_l {
+                if let Some(url) = self.current_item_url() {
+                    ui.ctx().copy_text(url);
+                    self.status = "已复制链接到剪贴板".to_string();
+                }
+            }
         }
 
         let t = self.theme.clone();
@@ -1549,12 +2181,22 @@ impl eframe::App for App {
 
         self.header(ui, &t);
         self.status_bar(ui, &t);
-        self.sidebar(ui, &t);
-        if self.selected_item.is_some() {
-            self.detail_panel(ui, &t);
-        }
-        if !(self.selected_item.is_some() && self.detail_wide) {
-            self.main_panel(ui, &t);
+        match self.view {
+            MainView::Repo => {
+                self.sidebar(ui, &t);
+                if self.selected_item.is_some() {
+                    self.detail_panel(ui, &t);
+                }
+                if !(self.selected_item.is_some() && self.detail_wide) {
+                    self.main_panel(ui, &t);
+                }
+            }
+            MainView::Notifications => {
+                self.notifications_panel(ui, &t);
+            }
+            MainView::Search => {
+                self.search_panel(ui, &t);
+            }
         }
     }
 }
