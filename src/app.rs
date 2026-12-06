@@ -2144,9 +2144,6 @@ impl App {
                             t.border_default
                         };
                         av_p.circle_stroke(av_rect.center(), 13.5, Stroke::new(1.2, ring_col));
-                        if av_resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
                         if av_resp.clicked() {
                             want_toggle_profile = true;
                         }
@@ -2941,32 +2938,34 @@ impl App {
                                             Sense::click(),
                                         );
                                         if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                             ui.painter().rect_filled(
                                                 rect,
                                                 CornerRadius::same(4),
-                                                t.bg_muted,
+                                                t.btn_bg_hover,
                                             );
                                         }
                                         let p = ui.painter_at(rect);
-                                        let prefix = if ent.is_dir { "[DIR]" } else { "     " };
-                                        let col = if ent.is_dir {
+                                        let icon_center = pos2(rect.left() + 16.0, rect.center().y);
+                                        if ent.is_dir {
+                                            let dir_col = if t.mode == Mode::Dark {
+                                                Color32::from_rgb(0x79, 0xc0, 0xff)
+                                            } else {
+                                                Color32::from_rgb(0x54, 0xae, 0xff)
+                                            };
+                                            icons::folder(&p, icon_center, 7.0, dir_col);
+                                        } else {
+                                            icons::file(&p, icon_center, 7.0, t.fg_muted);
+                                        }
+                                        let col = if resp.hovered() && ent.is_dir {
                                             t.accent_fg
                                         } else {
                                             t.fg_default
                                         };
                                         p.text(
-                                            pos2(rect.left() + 8.0, rect.center().y),
-                                            Align2::LEFT_CENTER,
-                                            prefix,
-                                            mono(11.0),
-                                            t.fg_muted,
-                                        );
-                                        p.text(
-                                            pos2(rect.left() + 52.0, rect.center().y),
+                                            pos2(rect.left() + 34.0, rect.center().y),
                                             Align2::LEFT_CENTER,
                                             &ent.name,
-                                            mono(12.5),
+                                            prop(13.0),
                                             col,
                                         );
                                         if !ent.is_dir {
@@ -3566,8 +3565,7 @@ impl App {
                             Sense::click(),
                         );
                         if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter().rect_filled(rect, 0.0, t.bg_inset);
+                            ui.painter().rect_filled(rect, 0.0, t.btn_bg_hover);
                         }
                         let p = ui.painter_at(rect);
                         p.hline(
@@ -3740,8 +3738,7 @@ impl App {
                             Sense::click(),
                         );
                         if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter().rect_filled(rect, 0.0, t.bg_inset);
+                            ui.painter().rect_filled(rect, 0.0, t.btn_bg_hover);
                         }
                         let p = ui.painter_at(rect);
                         p.hline(
@@ -4504,9 +4501,8 @@ impl App {
                                 Sense::click(),
                             );
                             if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(6), t.bg_muted);
+                                    .rect_filled(rect, CornerRadius::same(6), t.btn_bg_hover);
                             }
                             ui.painter().text(
                                 pos2(rect.left() + 8.0, rect.center().y),
@@ -4751,9 +4747,8 @@ impl App {
                                 Sense::click(),
                             );
                             if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                                 ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(6), t.bg_muted);
+                                    .rect_filled(rect, CornerRadius::same(6), t.btn_bg_hover);
                             }
                             icon(
                                 &ui.painter_at(rect),
@@ -4943,9 +4938,6 @@ impl App {
                                     if active { bold(12.5) } else { prop(12.5) },
                                     if active { t.fg_default } else { t.fg_muted },
                                 );
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
                                 resp.clicked()
                             };
 
@@ -6016,9 +6008,6 @@ fn icon_tex_button(
     } else {
         fallback(&p, rect.center(), 7.5, fg);
     }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
     resp.on_hover_text(tooltip)
 }
 
@@ -6059,9 +6048,6 @@ fn icon_button(
             t.accent_emphasis,
         );
     }
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
     resp.on_hover_text(tooltip)
 }
 
@@ -6089,6 +6075,14 @@ fn tab_button(
 
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 38.0), Sense::click());
     let p = ui.painter_at(rect);
+
+    if resp.hovered() && !selected {
+        p.rect_filled(
+            rect.shrink2(vec2(2.0, 5.0)),
+            CornerRadius::same(6),
+            t.btn_bg_hover,
+        );
+    }
 
     let color = if selected || resp.hovered() {
         t.fg_default
@@ -6180,7 +6174,7 @@ fn draw_repo_row(
             t.accent_emphasis,
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, 0.0, t.bg_muted);
+        p.rect_filled(rect, 0.0, t.btn_bg_hover);
     }
 
     let ic = rect.min + vec2(20.0, 17.0);
@@ -6267,7 +6261,7 @@ fn draw_item_row(
     if selected {
         p.rect_filled(rect, 0.0, t.accent_muted);
     } else if resp.hovered() {
-        p.rect_filled(rect, 0.0, t.bg_muted);
+        p.rect_filled(rect, 0.0, t.btn_bg_hover);
     }
     p.hline(
         rect.x_range(),
@@ -6482,7 +6476,6 @@ fn draw_profile_sidebar(
                     avatar(&ui.painter_at(rect), rect.center(), 16.0, &o.login, t);
                 }
                 if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     ui.painter().rect_stroke(
                         rect,
                         CornerRadius::same(6),
@@ -6605,7 +6598,11 @@ fn draw_pinned_card(
                     .sense(Sense::click()),
                 );
                 if resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    ui.painter().rect_filled(
+                        resp.rect.expand2(vec2(4.0, 1.5)),
+                        CornerRadius::same(4),
+                        t.accent_muted.linear_multiply(2.0),
+                    );
                 }
                 if resp.clicked() {
                     *open_repo = Some(r.name_with_owner.clone());
@@ -6883,7 +6880,11 @@ fn draw_contrib_activity(
                             .sense(Sense::click()),
                         );
                         if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                resp.rect.expand2(vec2(4.0, 1.5)),
+                                CornerRadius::same(4),
+                                t.accent_muted.linear_multiply(2.0),
+                            );
                         }
                         if resp.clicked() {
                             *open_repo = Some(item.name_with_owner.clone());
@@ -6939,7 +6940,11 @@ fn draw_contrib_activity(
                             .sense(Sense::click()),
                         );
                         if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                resp.rect.expand2(vec2(4.0, 1.5)),
+                                CornerRadius::same(4),
+                                t.accent_muted.linear_multiply(2.0),
+                            );
                         }
                         if resp.clicked() {
                             *open_repo = Some(cr.name_with_owner.clone());

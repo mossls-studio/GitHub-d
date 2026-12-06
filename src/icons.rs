@@ -327,3 +327,36 @@ pub fn copy(p: &Painter, c: Pos2, r: f32, col: Color32) {
     p.line_segment([bmin, bmin + vec2(r * 0.85, 0.0)], s);
     p.line_segment([bmin, bmin + vec2(0.0, r * 0.95)], s);
 }
+
+/// 文件夹（GitHub 蓝色填充剪影）
+pub fn folder(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let body = Rect::from_min_max(
+        c + vec2(-r * 0.92, -r * 0.38),
+        c + vec2(r * 0.92, r * 0.72),
+    );
+    let tab = Rect::from_min_max(
+        c + vec2(-r * 0.92, -r * 0.68),
+        c + vec2(-r * 0.12, -r * 0.25),
+    );
+    p.rect_filled(tab, r * 0.18, col);
+    p.rect_filled(body, r * 0.2, col);
+}
+
+/// 文件（折角文档描边）
+pub fn file(p: &Painter, c: Pos2, r: f32, col: Color32) {
+    let s = st(col, r * 0.17);
+    let rect = Rect::from_center_size(c, vec2(r * 1.32, r * 1.64));
+    let fold = r * 0.42;
+    let tl = rect.left_top();
+    let tr_pre = rect.right_top() - vec2(fold, 0.0);
+    let tr_post = rect.right_top() + vec2(0.0, fold);
+    let br = rect.right_bottom();
+    let bl = rect.left_bottom();
+    p.line_segment([tl, tr_pre], s);
+    p.line_segment([tr_pre, tr_post], s);
+    p.line_segment([tr_post, br], s);
+    p.line_segment([br, bl], s);
+    p.line_segment([bl, tl], s);
+    p.line_segment([tr_pre, tr_pre + vec2(0.0, fold)], s);
+    p.line_segment([tr_pre + vec2(0.0, fold), tr_post], s);
+}

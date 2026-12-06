@@ -30,14 +30,18 @@ use std::time::Instant;
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
-    let load = |path: &str| -> Option<Arc<egui::FontData>> {
-        std::fs::read(path)
-            .ok()
+    let load_first = |paths: &[&str]| -> Option<Arc<egui::FontData>> {
+        paths
+            .iter()
+            .find_map(|p| std::fs::read(p).ok())
             .map(|b| Arc::new(egui::FontData::from_owned(b)))
     };
 
-    // 正文：Segoe UI（Primer 在 Windows 上的界面字体）
-    if let Some(f) = load(r"C:\Windows\Fonts\segoeui.ttf") {
+    // 正文：Material 推荐 Roboto（回退 Segoe UI）
+    if let Some(f) = load_first(&[
+        r"C:\Windows\Fonts\Roboto-Regular.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+    ]) {
         fonts.font_data.insert("ui".to_owned(), f);
         fonts
             .families
@@ -45,10 +49,14 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "ui".to_owned());
     }
-    timing::mark("字体：Segoe UI 已读");
+    timing::mark("字体：Roboto / Segoe UI 已读");
 
-    // 粗体：单独一族，供标题与强调用
-    if let Some(f) = load(r"C:\Windows\Fonts\segoeuib.ttf") {
+    // 粗体：Roboto Bold（回退 Roboto Medium / Segoe UI Bold）
+    if let Some(f) = load_first(&[
+        r"C:\Windows\Fonts\Roboto-Bold.ttf",
+        r"C:\Windows\Fonts\Roboto-Medium.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
+    ]) {
         fonts.font_data.insert("uibold".to_owned(), f);
         fonts
             .families
@@ -57,8 +65,11 @@ fn setup_fonts(ctx: &egui::Context) {
             .push("uibold".to_owned());
     }
 
-    // 等宽：Cascadia Mono
-    if let Some(f) = load(r"C:\Windows\Fonts\CascadiaMono.ttf") {
+    // 等宽：Roboto Mono（回退 Cascadia Mono）
+    if let Some(f) = load_first(&[
+        r"C:\Windows\Fonts\RobotoMono-Regular.ttf",
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+    ]) {
         fonts.font_data.insert("code".to_owned(), f);
         fonts
             .families
@@ -66,20 +77,54 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "code".to_owned());
     }
-    timing::mark("字体：Segoe UI Bold + Cascadia Mono 已读");
+    timing::mark("字体：Roboto Bold + Roboto Mono 已读");
 
-    // 中文兜底：等线（16 MB，最大的一块）
-    if let Some(f) = load(r"C:\Windows\Fonts\Deng.ttf") {
+    // 中文兜底：常规/等宽优先 Noto Sans SC（回退微软雅黑/等线），粗体优先微软雅黑粗体保证笔画重量
+    if let Some(f) = load_first(&[
+        r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\Deng.ttf",
+    ]) {
         fonts.font_data.insert("cjk".to_owned(), f);
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("cjk".to_owned());
+        }
+    }
+    if let Some(f) = load_first(&[
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
+        r"C:\Windows\Fonts\Deng.ttf",
+    ]) {
+        fonts.font_data.insert("cjk_bold".to_owned(), f);
+        fonts
+            .families
+            .entry(FontFamily::Name("bold".into()))
+            .or_default()
+            .push("cjk_bold".to_owned());
+    }
+    timing::mark("字体：Noto Sans SC / 雅黑已读");
+
+    // Emoji 与符号兜底，消除 □ 方块
+    if let Some(f) = load_first(&[r"C:\Windows\Fonts\seguiemj.ttf"]) {
+        fonts.font_data.insert("emoji".to_owned(), f);
         for fam in [
             FontFamily::Proportional,
             FontFamily::Monospace,
             FontFamily::Name("bold".into()),
         ] {
-            fonts.families.entry(fam).or_default().push("cjk".to_owned());
+            fonts.families.entry(fam).or_default().push("emoji".to_owned());
         }
     }
-    timing::mark("字体：等线已读");
+    if let Some(f) = load_first(&[r"C:\Windows\Fonts\seguisym.ttf"]) {
+        fonts.font_data.insert("sym".to_owned(), f);
+        for fam in [
+            FontFamily::Proportional,
+            FontFamily::Monospace,
+            FontFamily::Name("bold".into()),
+        ] {
+            fonts.families.entry(fam).or_default().push("sym".to_owned());
+        }
+    }
 
     ctx.set_fonts(fonts);
     timing::mark("字体：set_fonts 完成");

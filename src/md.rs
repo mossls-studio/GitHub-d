@@ -5,10 +5,10 @@
 //! 分割线、HTML 注释。GitHub 评论里单换行即换行，这里按行渲染，与之一致。
 
 use crate::img::{ImageStore, ImgRef};
-use crate::theme::{bold, mono, prop, Theme};
+use crate::theme::{bold, mono, prop, Mode, Theme};
 use eframe::egui::{
     self, pos2, text::LayoutJob, vec2, Align, Align2, Color32, CornerRadius, Painter, Pos2, Rect,
-    Response, Sense, Stroke, StrokeKind, TextFormat, Ui,
+    Response, RichText, Sense, Stroke, StrokeKind, TextFormat, Ui,
 };
 
 pub struct MdContext<'a> {
@@ -169,23 +169,15 @@ pub fn render_with(ui: &mut Ui, text: &str, t: &Theme, ctx: &mut MdContext<'_>) 
 
         // HTML 标题 <h1..h6 ...>...</h1..h6>
         if let Some((lvl, align_center, inner)) = parse_html_heading(trimmed) {
-            let size = match lvl {
-                1 => 20.0,
-                2 => 16.0,
-                _ => 14.0,
-            };
             let md_inner = html_inline_to_md(&inner);
-            paragraph_ex(
+            render_heading(
                 ui,
+                lvl,
                 &md_inner,
-                bold(size),
-                t,
-                0.0,
-                t.fg_default,
                 align_center || center_depth > 0,
+                t,
                 ctx.repo_base,
             );
-            ui.add_space(2.0);
             idx += 1;
             continue;
         }
@@ -211,49 +203,113 @@ pub fn render_with(ui: &mut Ui, text: &str, t: &Theme, ctx: &mut MdContext<'_>) 
             continue;
         }
 
-        // Markdown 标题
+        // Markdown 标题（兼容 # Title 以及翻译后偶发丢空格的 ##Title，排除 #123 编号）
         let hashes = trimmed.chars().take_while(|c| *c == '#').count();
-        if hashes > 0 && hashes <= 6 && trimmed.chars().nth(hashes) == Some(' ') {
-            let body = html_inline_to_md(trimmed[hashes + 1..].trim());
-            let size = match hashes {
-                1 => 20.0,
-                2 => 16.0,
-                _ => 14.0,
-            };
-            paragraph_ex(
-                ui,
-                &body,
-                bold(size),
-                t,
-                0.0,
-                t.fg_default,
-                center_depth > 0,
-                ctx.repo_base,
-            );
-            ui.add_space(2.0);
-            idx += 1;
-            continue;
+        if (1..=6).contains(&hashes) {
+            let after = &trimmed[hashes..];
+            let next_ch = after.chars().next();
+            let is_heading = next_ch == Some(' ')
+                || next_ch
+                    .map(|c| c != '#' && !c.is_ascii_digit())
+                    .unwrap_or(false);
+            if is_heading {
+                let body = html_inline_to_md(after.trim());
+                render_heading(ui, hashes as u8, &body, center_depth > 0, t, ctx.repo_base);
+                idx += 1;
+                continue;
+            }
         }
 
-        // 引用
-        if let Some(rest) = trimmed.strip_prefix('>') {
-            let rest = html_inline_to_md(rest.trim_start());
-            let resp = egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: 14,
-                    right: 0,
-                    top: 1,
-                    bottom: 1,
-                })
-                .show(ui, |ui| {
-                    paragraph_ex(ui, &rest, prop(14.0), t, 0.0, t.fg_muted, false, ctx.repo_base);
-                })
-                .response;
-            let bar = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
-            ui.painter_at(bar).rect_filled(bar, 1.0, t.border_emphasis);
-            ui.add_space(4.0);
-            idx += 1;
-            continue;
+        // 引用 & GitHub Callout 提示块 (> [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION])
+        if trimmed.starts_with('>') {
+            let mut q_lines = Vec::new();
+            let mut j = idx;
+            while j < lines.len() {
+                let qt = lines[j].trim();
+                if let Some(rest) = qt.strip_prefix('>') {
+                    q_lines.push(rest.trim_start());
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some((alert_title, alert_col)) = q_lines.first().and_then(|s| parse_alert_tag(s, t)) {
+                let resp = egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(
+                        alert_col.r(),
+                        alert_col.g(),
+                        alert_col.b(),
+                        18,
+                    ))
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 10,
+                        top: 8,
+                        bottom: 8,
+                    })
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 6,
+                        sw: 0,
+                        se: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(alert_title).font(bold(13.5)).color(alert_col));
+                        ui.add_space(4.0);
+                        for ql in q_lines.iter().skip(1) {
+                            let converted = html_inline_to_md(ql);
+                            if !converted.trim().is_empty() {
+                                paragraph_ex(
+                                    ui,
+                                    &converted,
+                                    prop(13.5),
+                                    t,
+                                    0.0,
+                                    t.fg_default,
+                                    false,
+                                    ctx.repo_base,
+                                );
+                            }
+                        }
+                    })
+                    .response;
+                let bar = Rect::from_min_size(resp.rect.min, vec2(3.5, resp.rect.height()));
+                ui.painter_at(bar).rect_filled(bar, 1.0, alert_col);
+                ui.add_space(6.0);
+                idx = j;
+                continue;
+            } else {
+                let resp = egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 0,
+                        top: 2,
+                        bottom: 2,
+                    })
+                    .show(ui, |ui| {
+                        for ql in &q_lines {
+                            let converted = html_inline_to_md(ql);
+                            if !converted.trim().is_empty() {
+                                paragraph_ex(
+                                    ui,
+                                    &converted,
+                                    prop(14.0),
+                                    t,
+                                    0.0,
+                                    t.fg_muted,
+                                    false,
+                                    ctx.repo_base,
+                                );
+                            }
+                        }
+                    })
+                    .response;
+                let bar = Rect::from_min_size(resp.rect.min, vec2(3.0, resp.rect.height()));
+                ui.painter_at(bar).rect_filled(bar, 1.0, t.border_emphasis);
+                ui.add_space(6.0);
+                idx = j;
+                continue;
+            }
         }
 
         // 列表
@@ -357,7 +413,7 @@ fn render_table(ui: &mut Ui, header: &[String], rows: &[Vec<String>], t: &Theme)
             let (job, links) =
                 inline_job(txt, &font, t, (col_w - pad_x * 2.0).max(24.0), t.fg_default);
             let g = ui.painter().layout_job(job.clone());
-            row_h = row_h.max(g.size().y + pad_y * 2.0);
+            row_h = row_h.max(g.size().y + pad_y * 2.0 + 4.0);
             jobs.push((job, g, links));
         }
 
@@ -389,7 +445,7 @@ fn render_table(ui: &mut Ui, header: &[String], rows: &[Vec<String>], t: &Theme)
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(cell_rect), |ui| {
                 let resp = ui.add(egui::Label::new(job).selectable(true).wrap());
-                handle_link_interaction(ui, &resp, &g, resp.rect.min, &links);
+                handle_link_interaction(ui, &resp, &g, resp.rect.min, &links, t);
             });
         }
     };
@@ -452,6 +508,7 @@ fn handle_link_interaction(
     galley: &egui::Galley,
     origin: Pos2,
     links: &[LinkSpan],
+    t: &Theme,
 ) {
     if links.is_empty() || !resp.hovered() {
         return;
@@ -467,11 +524,90 @@ fn handle_link_interaction(
     if let Some(hit) = links.iter().find(|l| {
         idx >= egui::text::CharIndex(l.char_start) && idx < egui::text::CharIndex(l.char_end)
     }) {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let p_start = galley.pos_from_cursor(egui::text::CCursor::new(hit.char_start));
+        let p_end = galley.pos_from_cursor(egui::text::CCursor::new(hit.char_end));
+        let hi_rect = if (p_start.min.y - p_end.min.y).abs() < 2.0 {
+            Rect::from_min_max(
+                origin + vec2(p_start.min.x - 3.0, p_start.min.y - 1.0),
+                origin + vec2(p_end.max.x + 3.0, p_end.max.y + 1.0),
+            )
+        } else {
+            let cur_p = galley.pos_from_cursor(egui::text::CCursor::new(idx.0));
+            Rect::from_min_max(
+                origin + vec2(0.0, cur_p.min.y - 1.0),
+                origin + vec2(galley.size().x, cur_p.max.y + 1.0),
+            )
+        };
+        let fill = if t.mode == Mode::Dark {
+            Color32::from_rgba_unmultiplied(68, 147, 248, 48)
+        } else {
+            Color32::from_rgba_unmultiplied(9, 105, 218, 30)
+        };
+        ui.painter().rect_filled(hi_rect, CornerRadius::same(4), fill);
+
+        egui::Area::new(egui::Id::unique(("md_link_tip", hit.char_start)))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos + vec2(12.0, 18.0))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(t.bg_overlay)
+                    .stroke(Stroke::new(1.0, t.border_default))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&hit.url).font(prop(11.5)).color(t.fg_default));
+                    });
+            });
+
         if resp.clicked() {
             ui.ctx()
                 .open_url(egui::OpenUrl::new_tab(hit.url.clone()));
         }
+    }
+}
+
+fn render_heading(
+    ui: &mut Ui,
+    lvl: u8,
+    text: &str,
+    centered: bool,
+    t: &Theme,
+    repo_base: Option<(&str, &str, &str)>,
+) {
+    let size = match lvl {
+        1 => 22.0,
+        2 => 17.5,
+        3 => 15.0,
+        _ => 14.0,
+    };
+    ui.add_space(if lvl <= 2 { 12.0 } else { 6.0 });
+    paragraph_ex(ui, text, bold(size), t, 0.0, t.fg_default, centered, repo_base);
+    if lvl <= 2 {
+        ui.add_space(4.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter()
+            .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, t.border_muted));
+        ui.add_space(6.0);
+    } else {
+        ui.add_space(2.0);
+    }
+}
+
+fn parse_alert_tag(line: &str, t: &Theme) -> Option<(&'static str, Color32)> {
+    let tr = line.trim();
+    if tr.eq_ignore_ascii_case("[!NOTE]") {
+        Some(("注意", t.accent_fg))
+    } else if tr.eq_ignore_ascii_case("[!TIP]") {
+        Some(("提示", t.success))
+    } else if tr.eq_ignore_ascii_case("[!IMPORTANT]") {
+        Some(("重要", t.done))
+    } else if tr.eq_ignore_ascii_case("[!WARNING]") {
+        Some(("警告", t.attention))
+    } else if tr.eq_ignore_ascii_case("[!CAUTION]") {
+        Some(("小心", t.danger))
+    } else {
+        None
     }
 }
 
@@ -517,7 +653,7 @@ fn paragraph_ex(
         ui.add(egui::Label::new(job).selectable(true).wrap())
     };
     if let Some(g) = galley {
-        handle_link_interaction(ui, &resp, &g, resp.rect.min, &links);
+        handle_link_interaction(ui, &resp, &g, resp.rect.min, &links, t);
     }
 }
 
@@ -729,7 +865,6 @@ pub fn code_block(ui: &mut Ui, code: &str, lang: &str, t: &Theme) {
         Sense::click(),
     );
     if copy_resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         p.rect_filled(copy_rect, CornerRadius::same(3), t.btn_bg_hover);
     }
     p.text(
@@ -836,42 +971,41 @@ fn inline_job(
             }
         }
 
-        // 粗体 **text**
+        // 粗体 **text**（支持内部嵌套 [label](url)）
         if chars[i] == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
             if let Some(end) = find_seq(&chars, i + 2, "**") {
                 flush(&mut job, &mut char_pos, &mut plain);
                 let s: String = chars[i + 2..end].iter().collect();
-                append_fmt(
+                append_styled_with_links(
                     &mut job,
                     &mut char_pos,
+                    &mut links,
                     &s,
-                    TextFormat {
-                        font_id: bold(size),
-                        color: t.fg_default,
-                        ..Default::default()
-                    },
+                    bold(size),
+                    t.fg_default,
+                    false,
+                    t,
                 );
                 i = end + 2;
                 continue;
             }
         }
 
-        // 斜体 *text*
+        // 斜体 *text*（支持内部嵌套 [label](url)）
         if chars[i] == '*' && !(i + 1 < chars.len() && chars[i + 1] == '*') {
             if let Some(end) = (i + 1..chars.len()).find(|j| chars[*j] == '*') {
                 if end > i + 1 {
                     flush(&mut job, &mut char_pos, &mut plain);
                     let s: String = chars[i + 1..end].iter().collect();
-                    append_fmt(
+                    append_styled_with_links(
                         &mut job,
                         &mut char_pos,
+                        &mut links,
                         &s,
-                        TextFormat {
-                            font_id: font.clone(),
-                            color,
-                            italics: true,
-                            ..Default::default()
-                        },
+                        font.clone(),
+                        color,
+                        true,
+                        t,
                     );
                     i = end + 1;
                     continue;
@@ -983,6 +1117,76 @@ fn inline_job(
 
     flush(&mut job, &mut char_pos, &mut plain);
     (job, links)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_styled_with_links(
+    job: &mut LayoutJob,
+    char_pos: &mut usize,
+    links: &mut Vec<LinkSpan>,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+    italics: bool,
+    t: &Theme,
+) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut plain = String::new();
+
+    let flush_plain = |job: &mut LayoutJob, char_pos: &mut usize, plain: &mut String| {
+        if !plain.is_empty() {
+            *char_pos += plain.chars().count();
+            job.append(
+                plain,
+                0.0,
+                TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    italics,
+                    ..Default::default()
+                },
+            );
+            plain.clear();
+        }
+    };
+
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some((label_end, url_end)) = parse_link(&chars, i) {
+                flush_plain(job, char_pos, &mut plain);
+                let lbl: String = chars[i + 1..label_end].iter().collect();
+                let url: String = chars[label_end + 2..url_end].iter().collect();
+                let start = *char_pos;
+                if !lbl.is_empty() {
+                    *char_pos += lbl.chars().count();
+                    job.append(
+                        &lbl,
+                        0.0,
+                        TextFormat {
+                            font_id: font.clone(),
+                            color: t.accent_fg,
+                            italics,
+                            underline: Stroke::new(1.0, t.accent_fg),
+                            ..Default::default()
+                        },
+                    );
+                }
+                if !url.trim().is_empty() {
+                    links.push(LinkSpan {
+                        char_start: start,
+                        char_end: *char_pos,
+                        url: url.trim().to_string(),
+                    });
+                }
+                i = url_end + 1;
+                continue;
+            }
+        }
+        plain.push(chars[i]);
+        i += 1;
+    }
+    flush_plain(job, char_pos, &mut plain);
 }
 
 fn starts_with(chars: &[char], at: usize, pat: &str) -> bool {
@@ -1464,103 +1668,180 @@ fn render_image_row(
     t: &Theme,
     ctx: &mut MdContext<'_>,
 ) {
-    let mut draw = |ui: &mut Ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-            for item in items {
-                let full_src = resolve_url(&item.src, ctx.repo_base, true);
-                let full_href = item
-                    .href
-                    .as_deref()
-                    .map(|h| resolve_url(h, ctx.repo_base, false));
-                let state = ctx
-                    .images
-                    .as_mut()
-                    .map(|store| store.get_or_load(ui.ctx(), &full_src))
-                    .unwrap_or(ImgRef::Failed);
+    enum Prepared<'a> {
+        Img {
+            tex: egui::TextureHandle,
+            disp: egui::Vec2,
+            href: Option<String>,
+            alt: &'a str,
+        },
+        Pill {
+            label: String,
+            href: Option<String>,
+            w: f32,
+        },
+    }
 
-                match state {
-                    ImgRef::Ready { tex, size } => {
-                        let [nw, nh] = size;
-                        let max_w = ui.available_width().min(680.0).max(40.0);
-                        let max_h = 360.0;
-                        let (mut w, mut h) = match (item.width, item.height) {
-                            (Some(w), Some(h)) => (w, h),
-                            (Some(w), None) => (w, nh * (w / nw.max(1.0))),
-                            (None, Some(h)) => (nw * (h / nh.max(1.0)), h),
-                            (None, None) => (nw, nh),
-                        };
-                        if w > max_w {
-                            let s = max_w / w.max(1.0);
-                            w *= s;
-                            h *= s;
-                        }
-                        if h > max_h {
-                            let s = max_h / h.max(1.0);
-                            w *= s;
-                            h *= s;
-                        }
-                        let disp = vec2(w.max(1.0), h.max(1.0));
+    let avail_w = ui.available_width().max(60.0);
+    let max_h = 840.0;
+    let gap = 6.0;
+
+    let mut prepared: Vec<Prepared<'_>> = Vec::with_capacity(items.len());
+    for item in items {
+        let full_src = resolve_url(&item.src, ctx.repo_base, true);
+        let full_href = item
+            .href
+            .as_deref()
+            .map(|h| resolve_url(h, ctx.repo_base, false));
+        let state = ctx
+            .images
+            .as_mut()
+            .map(|store| store.get_or_load(ui.ctx(), &full_src))
+            .unwrap_or(ImgRef::Failed);
+
+        match state {
+            ImgRef::Ready { tex, size } => {
+                let [nw, nh] = size;
+                let (mut w, mut h) = match (item.width, item.height) {
+                    (Some(w), Some(h)) => (w, h),
+                    (Some(w), None) => (w, nh * (w / nw.max(1.0))),
+                    (None, Some(h)) => (nw * (h / nh.max(1.0)), h),
+                    (None, None) => (nw, nh),
+                };
+                if w > avail_w {
+                    let s = avail_w / w.max(1.0);
+                    w *= s;
+                    h *= s;
+                }
+                if h > max_h {
+                    let s = max_h / h.max(1.0);
+                    w *= s;
+                    h *= s;
+                }
+                prepared.push(Prepared::Img {
+                    tex,
+                    disp: vec2(w.max(1.0), h.max(1.0)),
+                    href: full_href,
+                    alt: &item.alt,
+                });
+            }
+            ImgRef::Loading => {
+                let label = if item.alt.trim().is_empty() {
+                    "[加载图片…]".to_string()
+                } else {
+                    format!("[{}…]", item.alt.trim())
+                };
+                let w = md_pill_width(ui, &label).min(240.0).min(avail_w);
+                prepared.push(Prepared::Pill {
+                    label,
+                    href: full_href,
+                    w,
+                });
+            }
+            ImgRef::Failed => {
+                let label = if item.alt.trim().is_empty() {
+                    "[图片]".to_string()
+                } else {
+                    format!("[{}]", item.alt.trim())
+                };
+                let w = md_pill_width(ui, &label).min(240.0).min(avail_w);
+                prepared.push(Prepared::Pill {
+                    label,
+                    href: full_href,
+                    w,
+                });
+            }
+        }
+    }
+
+    // 按可用宽度折行，居中时每行前补齐水平留白实现真居中
+    let item_w = |p: &Prepared<'_>| -> f32 {
+        match p {
+            Prepared::Img { disp, .. } => disp.x,
+            Prepared::Pill { w, .. } => *w,
+        }
+    };
+    let mut rows: Vec<(Vec<usize>, f32)> = Vec::new();
+    let mut cur_row = Vec::new();
+    let mut cur_w = 0.0f32;
+    for (idx, p) in prepared.iter().enumerate() {
+        let w = item_w(p);
+        let add = if cur_row.is_empty() { w } else { gap + w };
+        if !cur_row.is_empty() && cur_w + add > avail_w {
+            rows.push((cur_row, cur_w));
+            cur_row = vec![idx];
+            cur_w = w;
+        } else {
+            cur_row.push(idx);
+            cur_w += add;
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push((cur_row, cur_w));
+    }
+
+    for (row_indices, row_w) in rows {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            if centered {
+                let pad = ((avail_w - row_w) * 0.5).max(0.0);
+                if pad > 0.5 {
+                    ui.add_space(pad);
+                }
+            }
+            for idx in row_indices {
+                match &prepared[idx] {
+                    Prepared::Img {
+                        tex,
+                        disp,
+                        href,
+                        alt,
+                    } => {
                         let (rect, resp) = ui.allocate_exact_size(
-                            disp,
-                            if full_href.is_some() {
+                            *disp,
+                            if href.is_some() {
                                 Sense::click()
                             } else {
                                 Sense::hover()
                             },
                         );
-                        egui::Image::new((tex.id(), disp))
+                        egui::Image::new((tex.id(), *disp))
                             .corner_radius(CornerRadius::same(3))
                             .paint_at(ui, rect);
-                        if let Some(link) = &full_href {
+                        if let Some(link) = href {
                             if resp.hovered() {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_stroke(
+                                    rect.expand(1.0),
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.2, t.accent_fg),
+                                    StrokeKind::Outside,
+                                );
                             }
                             if resp.clicked() {
                                 ui.ctx().open_url(egui::OpenUrl::new_tab(link.clone()));
                             }
-                            resp.on_hover_text(if item.alt.is_empty() {
+                            resp.on_hover_text(if alt.is_empty() {
                                 link.as_str()
                             } else {
-                                item.alt.as_str()
+                                *alt
                             });
-                        } else if !item.alt.is_empty() {
-                            resp.on_hover_text(item.alt.as_str());
+                        } else if !alt.is_empty() {
+                            resp.on_hover_text(*alt);
                         }
                     }
-                    ImgRef::Loading => {
-                        let label = if item.alt.trim().is_empty() {
-                            "[加载图片…]".to_string()
-                        } else {
-                            format!("[{}…]", item.alt.trim())
-                        };
-                        draw_img_pill(ui, &label, full_href.as_deref(), t);
-                    }
-                    ImgRef::Failed => {
-                        let label = if item.alt.trim().is_empty() {
-                            "[图片]".to_string()
-                        } else {
-                            format!("[{}]", item.alt.trim())
-                        };
-                        draw_img_pill(ui, &label, full_href.as_deref(), t);
+                    Prepared::Pill { label, href, w } => {
+                        draw_img_pill(ui, label, href.as_deref(), *w, t);
                     }
                 }
             }
         });
-    };
-
-    if centered {
-        ui.vertical_centered(draw);
-    } else {
-        draw(ui);
+        ui.add_space(4.0);
     }
-    ui.add_space(4.0);
 }
 
-fn draw_img_pill(ui: &mut Ui, label: &str, href: Option<&str>, t: &Theme) {
-    let tw = md_pill_width(ui, label);
+fn draw_img_pill(ui: &mut Ui, label: &str, href: Option<&str>, w: f32, t: &Theme) {
     let (rect, resp) = ui.allocate_exact_size(
-        vec2(tw.min(240.0), 22.0),
+        vec2(w, 22.0),
         if href.is_some() {
             Sense::click()
         } else {
@@ -1568,11 +1849,16 @@ fn draw_img_pill(ui: &mut Ui, label: &str, href: Option<&str>, t: &Theme) {
         },
     );
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(4), t.bg_muted);
+    let bg = if resp.hovered() && href.is_some() {
+        t.btn_bg_hover
+    } else {
+        t.bg_muted
+    };
+    p.rect_filled(rect, CornerRadius::same(4), bg);
     p.rect_stroke(
         rect,
         CornerRadius::same(4),
-        Stroke::new(1.0, t.border_muted),
+        Stroke::new(1.0, if resp.hovered() && href.is_some() { t.accent_fg } else { t.border_muted }),
         StrokeKind::Inside,
     );
     let col = if href.is_some() {
@@ -1589,12 +1875,10 @@ fn draw_img_pill(ui: &mut Ui, label: &str, href: Option<&str>, t: &Theme) {
         rect.width() - 16.0,
     );
     if let Some(link) = href {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
         if resp.clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(link.to_string()));
         }
+        resp.on_hover_text(link);
     }
 }
 

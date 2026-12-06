@@ -51,14 +51,14 @@ impl Default for TranslateConfig {
     }
 }
 
-/// FNV-1a 64-bit 稳定缓存键（v2：含 HTML/Markdown 标记保护）
+/// FNV-1a 64-bit 稳定缓存键（v3：含块级前缀与 HTML/Markdown 标记保护）
 pub fn cache_key(target_lang: &str, text: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in text.as_bytes() {
         h ^= b as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
-    format!("v2:{target_lang}:{h:016x}:{}", text.len())
+    format!("v3:{target_lang}:{h:016x}:{}", text.len())
 }
 
 fn is_cjk(c: char) -> bool {
@@ -292,6 +292,19 @@ pub fn protect_markup(text: &str) -> (String, Vec<String>) {
     };
 
     while i < len {
+        // 0. 行首 Markdown 块级前缀（标题 #、GitHub 提示块 > [!NOTE]、列表 -/*/+/任务、引用 >）
+        if i == 0 || bytes[i - 1] == b'\n' {
+            let line_rest = &text[i..];
+            let ws_len = line_rest.len() - line_rest.trim_start_matches([' ', '\t']).len();
+            let after_ws = &line_rest[ws_len..];
+            if let Some(prefix_len) = match_md_line_prefix(after_ws) {
+                let total_len = ws_len + prefix_len;
+                push_tok(&text[i..i + total_len], &mut out, &mut tokens);
+                i += total_len;
+                continue;
+            }
+        }
+
         // 1. 围栏代码块 ```...```
         if text[i..].starts_with("```") {
             let start = i;
@@ -364,6 +377,33 @@ pub fn protect_markup(text: &str) -> (String, Vec<String>) {
     }
 
     (out, tokens)
+}
+
+fn match_md_line_prefix(s: &str) -> Option<usize> {
+    // GitHub Callout Alert: > [!NOTE] ...
+    for pat in [
+        "> [!NOTE]",
+        "> [!TIP]",
+        "> [!IMPORTANT]",
+        "> [!WARNING]",
+        "> [!CAUTION]",
+    ] {
+        if s.len() >= pat.len() && s[..pat.len()].eq_ignore_ascii_case(pat) {
+            return Some(pat.len());
+        }
+    }
+    // 标题: # ~ ###### 后跟空格
+    let hashes = s.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && s.as_bytes().get(hashes) == Some(&b' ') {
+        return Some(hashes + 1);
+    }
+    // 任务列表 / 无序列表 / 引用
+    for pat in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "> "] {
+        if s.starts_with(pat) {
+            return Some(pat.len());
+        }
+    }
+    None
 }
 
 fn find_html_tag_end(s: &str) -> Option<usize> {
@@ -488,5 +528,19 @@ mod tests {
             restored,
             r#"<p align="center"><img src="a.svg" alt="logo"><b>你好世界</b></p> and [点击这里](https://example.com) with `code_id`"#
         );
+    }
+
+    #[test]
+    fn protect_markdown_headings_alerts_and_lists() {
+        let src = "## Animation\n> [!NOTE]\n- **Built-in** support";
+        let (masked, tokens) = protect_markup(src);
+        assert!(!masked.contains("##"));
+        assert!(!masked.contains("[!NOTE]"));
+        let fake_tr = masked
+            .replace("Animation", "动画")
+            .replace("Built-in", "内置")
+            .replace("support", "支持");
+        let restored = restore_markup(&fake_tr, &tokens);
+        assert_eq!(restored, "## 动画\n> [!NOTE]\n- **内置** 支持");
     }
 }

@@ -146,7 +146,7 @@ impl Theme {
             success_muted: hex("#2ea04326"),
 
             btn_bg: hex("#21262d"),
-            btn_bg_hover: hex("#30363d"),
+            btn_bg_hover: hex("#3b434d"),
             btn_bg_active: hex("#161b22"),
             btn_border: hex("#3d444d"),
             btn_fg: hex("#c9d1d9"),
@@ -202,7 +202,7 @@ impl Theme {
             success_muted: hex("#dafbe1"),
 
             btn_bg: hex("#f6f8fa"),
-            btn_bg_hover: hex("#eff2f5"),
+            btn_bg_hover: hex("#e8ecf0"),
             btn_bg_active: hex("#e6eaef"),
             btn_border: hex("#d1d9e0"),
             btn_fg: hex("#25292e"),
