@@ -236,6 +236,19 @@ fn selftest() {
         Err(e) => println!("通知跳过/提示：{e}"),
     }
 
+    let t = Instant::now();
+    match c.repo_labels("rust-lang", "rust") {
+        Ok(list) => println!(
+            "标签接口正常：{} 个标签 耗时={} ms",
+            list.len(),
+            t.elapsed().as_millis()
+        ),
+        Err(e) => {
+            eprintln!("标签接口失败：{e}");
+            std::process::exit(1);
+        }
+    }
+
     println!("数据层自检通过");
 }
 

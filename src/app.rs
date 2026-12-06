@@ -68,6 +68,33 @@ pub enum Msg {
         res: Result<(u64, Vec<SearchHit>), String>,
         ms: u128,
     },
+    CommentAdded {
+        repo: String,
+        number: u64,
+        res: Result<Comment, String>,
+        ms: u128,
+    },
+    StateChanged {
+        repo: String,
+        number: u64,
+        res: Result<State, String>,
+        ms: u128,
+    },
+    IssueCreated {
+        repo: String,
+        res: Result<u64, String>,
+        ms: u128,
+    },
+    RepoLabels {
+        repo: String,
+        res: Result<Vec<Label>, String>,
+    },
+    LabelsUpdated {
+        repo: String,
+        number: u64,
+        res: Result<Vec<Label>, String>,
+        ms: u128,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,6 +173,30 @@ pub struct App {
     search_loading: bool,
     search_error: Option<String>,
     search_seq: u64,
+
+    comment_draft: String,
+    comment_preview: bool,
+    comment_submitting: bool,
+    comment_error: Option<String>,
+
+    state_confirm: bool,
+    state_submitting: bool,
+
+    new_issue_open: bool,
+    new_issue_title: String,
+    new_issue_body: String,
+    new_issue_preview: bool,
+    new_issue_submitting: bool,
+    new_issue_error: Option<String>,
+
+    repo_labels_repo: String,
+    repo_labels: Vec<Label>,
+    repo_labels_loading: bool,
+    label_editor_open: bool,
+    label_draft: Vec<String>,
+    label_filter: String,
+    label_submitting: bool,
+    label_error: Option<String>,
 
     status: String,
     last_ms: Option<u128>,
@@ -239,6 +290,26 @@ impl App {
             search_loading: false,
             search_error: None,
             search_seq: 0,
+            comment_draft: String::new(),
+            comment_preview: false,
+            comment_submitting: false,
+            comment_error: None,
+            state_confirm: false,
+            state_submitting: false,
+            new_issue_open: false,
+            new_issue_title: String::new(),
+            new_issue_body: String::new(),
+            new_issue_preview: false,
+            new_issue_submitting: false,
+            new_issue_error: None,
+            repo_labels_repo: String::new(),
+            repo_labels: Vec::new(),
+            repo_labels_loading: false,
+            label_editor_open: false,
+            label_draft: Vec::new(),
+            label_filter: String::new(),
+            label_submitting: false,
+            label_error: None,
             status: "正在读取本机凭据…".to_string(),
             last_ms: None,
             state,
@@ -576,6 +647,168 @@ impl App {
                     }
                     Err(e) => {
                         self.search_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::CommentAdded {
+                repo,
+                number,
+                res,
+                ms,
+            } => {
+                self.comment_submitting = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok(comment) => {
+                        self.comment_draft.clear();
+                        self.comment_preview = false;
+                        self.comment_error = None;
+                        let cur_repo = self
+                            .selected_repo
+                            .and_then(|i| self.repos.get(i))
+                            .map(|r| r.name_with_owner.clone())
+                            .unwrap_or_default();
+                        if cur_repo.eq_ignore_ascii_case(&repo) {
+                            for it in &mut self.items.items {
+                                if it.number == number {
+                                    it.comment_count = it.comment_count.saturating_add(1);
+                                }
+                            }
+                            if self.selected_item == Some(number) {
+                                if let Some(d) = &mut self.detail {
+                                    d.comments.push(comment);
+                                    d.comment_total = d.comment_total.saturating_add(1);
+                                    self.store.save_detail(repo, number, d.clone());
+                                }
+                            }
+                        }
+                        self.status = format!("已发表评论 · {} ms", ms);
+                    }
+                    Err(e) => {
+                        self.comment_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::StateChanged {
+                repo,
+                number,
+                res,
+                ms,
+            } => {
+                self.state_submitting = false;
+                self.state_confirm = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok(new_state) => {
+                        let cur_repo = self
+                            .selected_repo
+                            .and_then(|i| self.repos.get(i))
+                            .map(|r| r.name_with_owner.clone())
+                            .unwrap_or_default();
+                        if cur_repo.eq_ignore_ascii_case(&repo) {
+                            for it in &mut self.items.items {
+                                if it.number == number {
+                                    it.state = new_state;
+                                }
+                            }
+                            if self.selected_item == Some(number) {
+                                if let Some(d) = &mut self.detail {
+                                    d.state = new_state;
+                                    self.store.save_detail(repo, number, d.clone());
+                                }
+                            }
+                        }
+                        let verb = if new_state == State::Open {
+                            "已重新打开"
+                        } else {
+                            "已关闭"
+                        };
+                        self.status = format!("{verb} #{number} · {ms} ms");
+                    }
+                    Err(e) => {
+                        self.comment_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::IssueCreated { repo, res, ms } => {
+                self.new_issue_submitting = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok(number) => {
+                        self.new_issue_open = false;
+                        self.new_issue_title.clear();
+                        self.new_issue_body.clear();
+                        self.new_issue_preview = false;
+                        self.new_issue_error = None;
+                        self.status = format!("已创建 #{number} · {ms} ms");
+                        let cur_repo = self
+                            .selected_repo
+                            .and_then(|i| self.repos.get(i))
+                            .map(|r| r.name_with_owner.clone())
+                            .unwrap_or_default();
+                        if cur_repo.eq_ignore_ascii_case(&repo) {
+                            self.request_items();
+                            self.open_item(number);
+                        }
+                    }
+                    Err(e) => {
+                        self.new_issue_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::RepoLabels { repo, res } => {
+                self.repo_labels_loading = false;
+                if !self.repo_labels_repo.eq_ignore_ascii_case(&repo) {
+                    return;
+                }
+                match res {
+                    Ok(list) => {
+                        self.repo_labels = list;
+                    }
+                    Err(e) => {
+                        self.label_error = Some(e.clone());
+                        self.status = e;
+                    }
+                }
+            }
+            Msg::LabelsUpdated {
+                repo,
+                number,
+                res,
+                ms,
+            } => {
+                self.label_submitting = false;
+                self.last_ms = Some(ms);
+                match res {
+                    Ok(new_labels) => {
+                        self.label_editor_open = false;
+                        self.label_error = None;
+                        let cur_repo = self
+                            .selected_repo
+                            .and_then(|i| self.repos.get(i))
+                            .map(|r| r.name_with_owner.clone())
+                            .unwrap_or_default();
+                        if cur_repo.eq_ignore_ascii_case(&repo) {
+                            for it in &mut self.items.items {
+                                if it.number == number {
+                                    it.labels = new_labels.clone();
+                                }
+                            }
+                            if self.selected_item == Some(number) {
+                                if let Some(d) = &mut self.detail {
+                                    d.labels = new_labels;
+                                    self.store.save_detail(repo, number, d.clone());
+                                }
+                            }
+                        }
+                        self.status = format!("已更新标签 · {ms} ms");
+                    }
+                    Err(e) => {
+                        self.label_error = Some(e.clone());
                         self.status = e;
                     }
                 }
@@ -929,6 +1162,159 @@ impl App {
         });
     }
 
+    fn request_add_comment(&mut self, number: u64) {
+        let body = self.comment_draft.trim().to_string();
+        if body.is_empty() || self.comment_submitting {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        self.comment_submitting = true;
+        self.comment_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.add_comment(&owner, &name, number, &body);
+            let _ = tx.send(Msg::CommentAdded {
+                repo: full,
+                number,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_set_state(&mut self, number: u64, open: bool) {
+        if self.state_submitting {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        self.state_submitting = true;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.set_issue_state(&owner, &name, number, open);
+            let _ = tx.send(Msg::StateChanged {
+                repo: full,
+                number,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_create_issue(&mut self) {
+        let title = self.new_issue_title.trim().to_string();
+        if title.is_empty() || self.new_issue_submitting {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        let body = self.new_issue_body.clone();
+        self.new_issue_submitting = true;
+        self.new_issue_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.create_issue(&owner, &name, &title, &body);
+            let _ = tx.send(Msg::IssueCreated {
+                repo: full,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_repo_labels(&mut self) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        if self.repo_labels_repo.eq_ignore_ascii_case(&full) && !self.repo_labels.is_empty() {
+            return;
+        }
+        self.repo_labels_repo = full.clone();
+        self.repo_labels.clear();
+        self.repo_labels_loading = true;
+        self.label_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let res = client.repo_labels(&owner, &name);
+            let _ = tx.send(Msg::RepoLabels { repo: full, res });
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_set_labels(&mut self, number: u64) {
+        if self.label_submitting {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(repo) = self.selected_repo.and_then(|i| self.repos.get(i)) else {
+            return;
+        };
+        let (owner, name, full) = (
+            repo.owner.clone(),
+            repo.name.clone(),
+            repo.name_with_owner.clone(),
+        );
+        let labels = self.label_draft.clone();
+        self.label_submitting = true;
+        self.label_error = None;
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let res = client.set_issue_labels(&owner, &name, number, &labels);
+            let _ = tx.send(Msg::LabelsUpdated {
+                repo: full,
+                number,
+                res,
+                ms: t0.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+    }
+
     /// `--repo owner/name`：选中指定仓库；不在列表里就临时插一条（用于截图自查公开仓库）
     fn force_select(&mut self, full: &str) -> usize {
         let lower = full.to_lowercase();
@@ -999,6 +1385,10 @@ impl App {
         self.detail_tab = DetailTab::Conversation;
         self.pr_files_loading = false;
         self.pr_files_error = None;
+        self.state_confirm = false;
+        self.comment_error = None;
+        self.label_editor_open = false;
+        self.label_error = None;
         self.diff.clear();
     }
 
@@ -1008,6 +1398,12 @@ impl App {
         self.detail_wide = false;
         self.pr_files_loading = false;
         self.pr_files_error = None;
+        self.state_confirm = false;
+        self.comment_draft.clear();
+        self.comment_preview = false;
+        self.comment_error = None;
+        self.label_editor_open = false;
+        self.label_error = None;
         self.diff.clear();
         let cached = self
             .selected_repo
@@ -1335,8 +1731,9 @@ impl App {
             ui.painter()
                 .hline(xr, y, Stroke::new(1.0, t.border_default));
 
-            // 状态筛选
+            // 状态筛选 + 新建 Issue
             ui.add_space(10.0);
+            let mut want_new_issue = false;
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
                 for (label, f) in [
@@ -1353,7 +1750,17 @@ impl App {
                     let (r, _) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::hover());
                     icons::dots(&ui.painter_at(r), r.center(), 5.0, t.fg_muted);
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(14.0);
+                    if primer_button(ui, "新建 Issue", t, true).clicked() {
+                        want_new_issue = true;
+                    }
+                });
             });
+            if want_new_issue {
+                self.new_issue_open = true;
+                self.new_issue_error = None;
+            }
             ui.add_space(10.0);
 
             if let Some(err) = &self.items_error {
@@ -1794,11 +2201,15 @@ impl App {
         let mut want_close = false;
         let mut want_tab: Option<DetailTab> = None;
         let mut want_wide: Option<bool> = None;
+        let mut want_set_state: Option<(u64, bool)> = None;
+        let mut want_send_comment: Option<u64> = None;
+        let mut want_open_labels: Option<Vec<String>> = None;
+        let mut want_save_labels: Option<u64> = None;
 
         Frame::new()
             .inner_margin(Margin::symmetric(18, 12))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if primer_button(ui, "关闭", t, false).clicked() {
                         want_close = true;
                     }
@@ -1835,6 +2246,35 @@ impl App {
                         let wide_label = if self.detail_wide { "还原" } else { "宽屏" };
                         if primer_button(ui, wide_label, t, false).clicked() {
                             want_wide = Some(!self.detail_wide);
+                        }
+
+                        if d.state != State::Merged {
+                            ui.add_space(4.0);
+                            let target_open = d.state == State::Closed;
+                            if self.state_submitting {
+                                let _ = primer_button(ui, "处理中…", t, false);
+                            } else if self.state_confirm {
+                                let confirm_txt = if target_open {
+                                    "确认重开"
+                                } else {
+                                    "确认关闭"
+                                };
+                                if primer_button(ui, confirm_txt, t, true).clicked() {
+                                    want_set_state = Some((d.number, target_open));
+                                }
+                                if primer_button(ui, "取消", t, false).clicked() {
+                                    self.state_confirm = false;
+                                }
+                            } else {
+                                let action_txt = match (d.kind, target_open) {
+                                    (_, true) => "重新打开",
+                                    (ItemKind::Issue, false) => "关闭 Issue",
+                                    (ItemKind::PullRequest, false) => "关闭 PR",
+                                };
+                                if primer_button(ui, action_txt, t, false).clicked() {
+                                    self.state_confirm = true;
+                                }
+                            }
                         }
                     }
                     if let Some(url) = self.current_item_url() {
@@ -1933,20 +2373,141 @@ impl App {
                             );
                             ui.label(RichText::new(meta).font(prop(12.5)).color(t.fg_muted));
 
-                            if !d.labels.is_empty() {
-                                ui.add_space(8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    for l in &d.labels {
-                                        let w = md::text_width(
-                                            ui.painter(),
-                                            &l.name,
-                                            &prop(11.5),
-                                        ) + 14.0;
-                                        let (r, _) =
-                                            ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
-                                        draw_pill(&ui.painter_at(r), r.min, l, t);
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for l in &d.labels {
+                                    let w = md::text_width(
+                                        ui.painter(),
+                                        &l.name,
+                                        &prop(11.5),
+                                    ) + 14.0;
+                                    let (r, _) =
+                                        ui.allocate_exact_size(vec2(w, 20.0), Sense::hover());
+                                    draw_pill(&ui.painter_at(r), r.min, l, t);
+                                }
+                                let lbl_btn = if self.label_editor_open {
+                                    "收起标签"
+                                } else {
+                                    "编辑标签"
+                                };
+                                if chip_button(ui, lbl_btn, self.label_editor_open, t).clicked() {
+                                    if self.label_editor_open {
+                                        self.label_editor_open = false;
+                                        self.label_error = None;
+                                    } else {
+                                        want_open_labels =
+                                            Some(d.labels.iter().map(|l| l.name.clone()).collect());
                                     }
-                                });
+                                }
+                            });
+
+                            if self.label_editor_open {
+                                ui.add_space(8.0);
+                                Frame::new()
+                                    .fill(t.bg_muted)
+                                    .stroke(Stroke::new(1.0, t.border_default))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.label_filter)
+                                                    .hint_text("筛选标签…")
+                                                    .desired_width(180.0),
+                                            );
+                                            if self.repo_labels_loading {
+                                                ui.label(
+                                                    RichText::new("正在加载仓库标签…")
+                                                        .font(prop(12.0))
+                                                        .color(t.fg_muted),
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                        let q = self.label_filter.trim().to_lowercase();
+                                        ScrollArea::vertical()
+                                            .id_salt("label_picker_scroll")
+                                            .max_height(160.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                for l in &self.repo_labels {
+                                                    if !q.is_empty()
+                                                        && !l.name.to_lowercase().contains(&q)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let checked = self
+                                                        .label_draft
+                                                        .iter()
+                                                        .any(|n| n == &l.name);
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        vec2(ui.available_width(), 24.0),
+                                                        Sense::click(),
+                                                    );
+                                                    let p = ui.painter_at(rect);
+                                                    if checked {
+                                                        p.rect_filled(
+                                                            rect,
+                                                            CornerRadius::same(4),
+                                                            t.accent_muted,
+                                                        );
+                                                    } else if resp.hovered() {
+                                                        p.rect_filled(
+                                                            rect,
+                                                            CornerRadius::same(4),
+                                                            t.bg_inset,
+                                                        );
+                                                    }
+                                                    let (_, border, _) = t.label_colors(&l.color);
+                                                    p.circle_filled(
+                                                        pos2(rect.left() + 12.0, rect.center().y),
+                                                        4.5,
+                                                        border,
+                                                    );
+                                                    let prefix = if checked { "✓ " } else { "   " };
+                                                    p.text(
+                                                        pos2(rect.left() + 24.0, rect.center().y),
+                                                        Align2::LEFT_CENTER,
+                                                        format!("{prefix}{}", l.name),
+                                                        prop(12.0),
+                                                        t.fg_default,
+                                                    );
+                                                    if resp.clicked() {
+                                                        if checked {
+                                                            self.label_draft
+                                                                .retain(|n| n != &l.name);
+                                                        } else {
+                                                            self.label_draft.push(l.name.clone());
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        if let Some(err) = &self.label_error {
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new(err)
+                                                    .font(prop(12.0))
+                                                    .color(t.danger),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            let save_lbl = if self.label_submitting {
+                                                "保存中…"
+                                            } else {
+                                                "保存标签"
+                                            };
+                                            if primer_button(ui, save_lbl, t, true).clicked()
+                                                && !self.label_submitting
+                                            {
+                                                want_save_labels = Some(d.number);
+                                            }
+                                            if primer_button(ui, "取消", t, false).clicked() {
+                                                self.label_editor_open = false;
+                                                self.label_error = None;
+                                            }
+                                        });
+                                    });
                             }
 
                             if d.kind == ItemKind::PullRequest {
@@ -2033,12 +2594,107 @@ impl App {
                                     });
                                 ui.add_space(8.0);
                             }
+
+                            // 底部评论编辑器
+                            ui.add_space(4.0);
+                            let item_num = d.number;
+                            Frame::new()
+                                .fill(t.bg_muted)
+                                .stroke(Stroke::new(1.0, t.border_default))
+                                .corner_radius(6)
+                                .inner_margin(Margin::same(12))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("发表评论")
+                                                .font(bold(13.0))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(8.0);
+                                        if chip_button(ui, "编辑", !self.comment_preview, t)
+                                            .clicked()
+                                        {
+                                            self.comment_preview = false;
+                                        }
+                                        if chip_button(ui, "预览", self.comment_preview, t)
+                                            .clicked()
+                                        {
+                                            self.comment_preview = true;
+                                        }
+                                    });
+                                    ui.add_space(8.0);
+                                    if self.comment_preview {
+                                        if self.comment_draft.trim().is_empty() {
+                                            ui.label(
+                                                RichText::new("（暂无内容）")
+                                                    .font(prop(12.5))
+                                                    .color(t.fg_subtle),
+                                            );
+                                        } else {
+                                            md::render(ui, &self.comment_draft, t);
+                                        }
+                                    } else {
+                                        let resp = ui.add(
+                                            TextEdit::multiline(&mut self.comment_draft)
+                                                .desired_rows(4)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("写下评论（支持 Markdown，Ctrl+Enter 发送）"),
+                                        );
+                                        if resp.has_focus()
+                                            && ui.input(|i| {
+                                                i.modifiers.command
+                                                    && i.key_pressed(egui::Key::Enter)
+                                            })
+                                        {
+                                            want_send_comment = Some(item_num);
+                                        }
+                                    }
+                                    if let Some(err) = &self.comment_error {
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(prop(12.0))
+                                                .color(t.danger),
+                                        );
+                                    }
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        let can_send = !self.comment_draft.trim().is_empty()
+                                            && !self.comment_submitting;
+                                        let btn_txt = if self.comment_submitting {
+                                            "发送中…"
+                                        } else {
+                                            "发送评论"
+                                        };
+                                        if primer_button(ui, btn_txt, t, can_send).clicked()
+                                            && can_send
+                                        {
+                                            want_send_comment = Some(item_num);
+                                        }
+                                    });
+                                });
                         });
                 });
         }
 
         if want_close {
             self.close_detail();
+        }
+        if let Some((num, open)) = want_set_state {
+            self.request_set_state(num, open);
+        }
+        if let Some(num) = want_send_comment {
+            self.request_add_comment(num);
+        }
+        if let Some(names) = want_open_labels {
+            self.label_editor_open = true;
+            self.label_draft = names;
+            self.label_filter.clear();
+            self.label_error = None;
+            self.request_repo_labels();
+        }
+        if let Some(num) = want_save_labels {
+            self.request_set_labels(num);
         }
         if let Some(tab) = want_tab {
             self.detail_tab = tab;
@@ -2055,6 +2711,99 @@ impl App {
         }
         if let Some(wide) = want_wide {
             self.detail_wide = wide;
+        }
+    }
+
+    fn new_issue_modal(&mut self, ctx: &egui::Context, t: &Theme) {
+        if !self.new_issue_open {
+            return;
+        }
+        let repo_name = self
+            .selected_repo
+            .and_then(|i| self.repos.get(i))
+            .map(|r| r.name_with_owner.clone())
+            .unwrap_or_default();
+        let mut want_submit = false;
+        let mut want_cancel = false;
+
+        egui::Window::new("新建 Issue")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("目标仓库：{repo_name}"))
+                        .font(prop(12.0))
+                        .color(t.fg_muted),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    TextEdit::singleline(&mut self.new_issue_title)
+                        .hint_text("Issue 标题（必填）")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if chip_button(ui, "编辑", !self.new_issue_preview, t).clicked() {
+                        self.new_issue_preview = false;
+                    }
+                    if chip_button(ui, "预览", self.new_issue_preview, t).clicked() {
+                        self.new_issue_preview = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if self.new_issue_preview {
+                    ScrollArea::vertical()
+                        .id_salt("new_issue_preview_scroll")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            if self.new_issue_body.trim().is_empty() {
+                                ui.label(
+                                    RichText::new("（暂无正文）")
+                                        .font(prop(12.5))
+                                        .color(t.fg_subtle),
+                                );
+                            } else {
+                                md::render(ui, &self.new_issue_body, t);
+                            }
+                        });
+                } else {
+                    ui.add(
+                        TextEdit::multiline(&mut self.new_issue_body)
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("描述问题或需求（支持 Markdown，可选）"),
+                    );
+                }
+                if let Some(err) = &self.new_issue_error {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).font(prop(12.0)).color(t.danger));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let can_submit = !self.new_issue_title.trim().is_empty()
+                        && !self.new_issue_submitting
+                        && !repo_name.is_empty();
+                    let btn_lbl = if self.new_issue_submitting {
+                        "提交中…"
+                    } else {
+                        "提交创建"
+                    };
+                    if primer_button(ui, btn_lbl, t, can_submit).clicked() && can_submit {
+                        want_submit = true;
+                    }
+                    if primer_button(ui, "取消", t, false).clicked() {
+                        want_cancel = true;
+                    }
+                });
+            });
+
+        if want_submit {
+            self.request_create_issue();
+        } else if want_cancel {
+            self.new_issue_open = false;
+            self.new_issue_error = None;
         }
     }
 
@@ -2128,6 +2877,11 @@ impl eframe::App for App {
             || self.pr_files_loading
             || self.notif_loading
             || self.search_loading
+            || self.comment_submitting
+            || self.state_submitting
+            || self.new_issue_submitting
+            || self.repo_labels_loading
+            || self.label_submitting
         {
             self.ctx
                 .request_repaint_after(Duration::from_millis(200));
@@ -2137,7 +2891,15 @@ impl eframe::App for App {
             self.focus_jump = true;
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.close_detail();
+            if self.new_issue_open {
+                self.new_issue_open = false;
+                self.new_issue_error = None;
+            } else if self.label_editor_open {
+                self.label_editor_open = false;
+                self.label_error = None;
+            } else {
+                self.close_detail();
+            }
         }
         if ui.input(|i| {
             i.key_pressed(egui::Key::F5)
@@ -2198,6 +2960,7 @@ impl eframe::App for App {
                 self.search_panel(ui, &t);
             }
         }
+        self.new_issue_modal(ui.ctx(), &t);
     }
 }
 

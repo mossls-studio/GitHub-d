@@ -843,4 +843,168 @@ impl Client {
             Err(e) => Err(format!("标为已读失败：{e}")),
         }
     }
+
+    fn rest_err(action: &str, err: ureq::Error) -> String {
+        match err {
+            ureq::Error::Status(code, resp) => {
+                let body: Value = resp.into_json().unwrap_or(Value::Null);
+                let msg = gs(&body, &["message"]);
+                let hint = match code {
+                    401 => "凭据无效或已过期",
+                    403 => "没有写权限或 token 缺少对应权限",
+                    404 => "目标不存在或没有访问权限",
+                    422 => "参数校验失败",
+                    _ => "请求被拒绝",
+                };
+                if msg.is_empty() {
+                    format!("{action}失败（HTTP {code}：{hint}）")
+                } else {
+                    format!("{action}失败（HTTP {code}：{hint}，{msg}）")
+                }
+            }
+            e => format!("{action}失败：{e}"),
+        }
+    }
+
+    /// 发表评论（POST /repos/{owner}/{name}/issues/{number}/comments）
+    pub fn add_comment(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        body: &str,
+    ) -> Result<Comment, String> {
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/issues/{number}/comments"
+        );
+        let resp = self
+            .agent
+            .post(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .send_json(json!({ "body": body }))
+            .map_err(|e| Self::rest_err("发表评论", e))?;
+        let v: Value = resp
+            .into_json()
+            .map_err(|e| format!("评论响应解析失败：{e}"))?;
+        let user = gs(&v, &["user", "login"]);
+        Ok(Comment {
+            author: if user.is_empty() {
+                "ghost".to_string()
+            } else {
+                user
+            },
+            body: gs(&v, &["body"]),
+            created_at: gs(&v, &["created_at"]),
+        })
+    }
+
+    /// 关闭或重新打开 Issue / PR（PATCH /repos/{owner}/{name}/issues/{number}）
+    pub fn set_issue_state(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        open: bool,
+    ) -> Result<State, String> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/issues/{number}");
+        let state_str = if open { "open" } else { "closed" };
+        self.agent
+            .patch(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .send_json(json!({ "state": state_str }))
+            .map_err(|e| Self::rest_err(if open { "重新打开" } else { "关闭" }, e))?;
+        Ok(if open { State::Open } else { State::Closed })
+    }
+
+    /// 新建 Issue（POST /repos/{owner}/{name}/issues）
+    pub fn create_issue(
+        &self,
+        owner: &str,
+        name: &str,
+        title: &str,
+        body: &str,
+    ) -> Result<u64, String> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/issues");
+        let resp = self
+            .agent
+            .post(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .send_json(json!({ "title": title, "body": body }))
+            .map_err(|e| Self::rest_err("创建 Issue", e))?;
+        let v: Value = resp
+            .into_json()
+            .map_err(|e| format!("创建 Issue 响应解析失败：{e}"))?;
+        let num = gu(&v, &["number"]);
+        if num == 0 {
+            return Err("创建 Issue 成功但未返回编号".to_string());
+        }
+        Ok(num)
+    }
+
+    /// 拉取仓库全部标签（只读：GET /repos/{owner}/{name}/labels?per_page=100）
+    pub fn repo_labels(&self, owner: &str, name: &str) -> Result<Vec<Label>, String> {
+        let url = format!("https://api.github.com/repos/{owner}/{name}/labels?per_page=100");
+        let resp = self
+            .agent
+            .get(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+            .map_err(|e| Self::rest_err("拉取仓库标签", e))?;
+        let arr: Vec<Value> = resp
+            .into_json()
+            .map_err(|e| format!("仓库标签解析失败：{e}"))?;
+        Ok(arr
+            .iter()
+            .map(|l| Label {
+                name: gs(l, &["name"]),
+                color: gs(l, &["color"]),
+            })
+            .filter(|l| !l.name.is_empty())
+            .collect())
+    }
+
+    /// 替换 Issue / PR 标签（PUT /repos/{owner}/{name}/issues/{number}/labels）
+    pub fn set_issue_labels(
+        &self,
+        owner: &str,
+        name: &str,
+        number: u64,
+        labels: &[String],
+    ) -> Result<Vec<Label>, String> {
+        let url = format!(
+            "https://api.github.com/repos/{owner}/{name}/issues/{number}/labels"
+        );
+        let resp = self
+            .agent
+            .put(&url)
+            .set("Authorization", &format!("bearer {}", self.token))
+            .set("User-Agent", UA)
+            .set("Accept", "application/vnd.github+json")
+            .set("X-GitHub-Api-Version", "2022-11-28")
+            .send_json(json!({ "labels": labels }))
+            .map_err(|e| Self::rest_err("更新标签", e))?;
+        let arr: Vec<Value> = resp
+            .into_json()
+            .map_err(|e| format!("标签响应解析失败：{e}"))?;
+        Ok(arr
+            .iter()
+            .map(|l| Label {
+                name: gs(l, &["name"]),
+                color: gs(l, &["color"]),
+            })
+            .filter(|l| !l.name.is_empty())
+            .collect())
+    }
 }
