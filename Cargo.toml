@@ -23,4 +23,4 @@ opt-level = 3
 
 # demo / probe-rs 是各自独立的验证工程，不进主 workspace
 [workspace]
-exclude = ["demo/egui-demo", "probe-rs"]
+exclude = ["demo/egui-demo", "probe-rs", "installer"]

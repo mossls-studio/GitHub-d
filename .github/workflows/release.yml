@@ -63,15 +63,13 @@ jobs:
           Copy-Item README.md, README.zh-CN.md, LICENSE $stage/
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/github-d-$tag-windows-x86_64.zip" -Force
 
-      - name: Build Windows installer (.exe) with Inno Setup
+      - name: Build GitHub-style native installer (.exe)
         shell: pwsh
         run: |
-          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
-          if (-not $iscc) {
-            choco install innosetup -y --no-progress
-          }
           $tag = "${{ needs.meta.outputs.tag }}"
-          iscc "/DMyAppVersion=$tag" packaging/windows/github-d.iss
+          cargo test --manifest-path installer/Cargo.toml
+          cargo build --release --manifest-path installer/Cargo.toml
+          Copy-Item installer/target/release/github-d-setup.exe "dist/github-d-$tag-windows-x86_64-setup.exe"
 
       - uses: actions/upload-artifact@v4
         with:

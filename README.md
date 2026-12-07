@@ -18,7 +18,7 @@ A fast, lightweight, cross-platform GitHub desktop client built with **Rust** (`
 
 Download the latest installer or portable archive from [GitHub Releases](../../releases):
 
-- **Windows (`x86_64`)**: `github-d-v*-windows-x86_64-setup.exe` (installer) or `.zip` (portable)
+- **Windows (`x86_64`)**: `github-d-v*-windows-x86_64-setup.exe` (GitHub Primer-style native graphical installer with 6-language UI & light/dark themes) or `.zip` (portable)
 - **macOS (`Apple Silicon` & `Intel`)**: `github-d-v*-macos-aarch64.dmg` / `github-d-v*-macos-x86_64.dmg`
 - **Linux (`x86_64`)**: `github-d-v*-linux-x86_64.deb` (Debian/Ubuntu) or `.tar.gz`
 
