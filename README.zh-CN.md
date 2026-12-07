@@ -16,11 +16,11 @@
 
 ## 安装与下载
 
-前往 [GitHub Releases](../../releases) 下载对应系统的安装包或便携包：
+前往 [GitHub Releases](https://github.com/mossls-studio/GitHub-d/releases) 下载对应系统的安装版或便携版：
 
-- **Windows (`x86_64`)**：`github-d-v*-windows-x86_64-setup.exe`（GitHub Primer 风格自研原生安装器，支持 6 国语言与深浅色主题）或 `.zip`（便携版）
-- **macOS (`Apple Silicon` & `Intel`)**：`github-d-v*-macos-aarch64.dmg` / `github-d-v*-macos-x86_64.dmg`
-- **Linux (`x86_64`)**：`github-d-v*-linux-x86_64.deb`（Debian/Ubuntu）或 `.tar.gz`
+- **Windows (`x86_64`)**：`github-d-v*-windows-x86_64-setup.exe`（GitHub Primer 风格自研原生安装器）或 `github-d-v*-windows-x86_64-portable.zip`（便携版）
+- **macOS (`Apple Silicon` & `Intel`)**：`github-d-v*-macos-{aarch64,x86_64}.dmg`（安装镜像）或 `github-d-v*-macos-{aarch64,x86_64}-portable.zip`（便携 `.app` 压缩包）
+- **Linux (`x86_64`)**：`github-d-v*-linux-x86_64.deb`（Debian/Ubuntu 安装包）或 `github-d-v*-linux-x86_64-portable.tar.gz`（便携版）
 
 ### 登录认证
 

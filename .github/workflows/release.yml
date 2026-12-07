@@ -61,7 +61,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target/release/github-d.exe $stage/
           Copy-Item README.md, README.zh-CN.md, LICENSE $stage/
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/github-d-$tag-windows-x86_64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/github-d-$tag-windows-x86_64-portable.zip" -Force
 
       - name: Build GitHub-style native installer (.exe)
         shell: pwsh
@@ -141,10 +141,19 @@ jobs:
           ln -s /Applications "$DMG_STAGE/Applications"
           hdiutil create -volname "GitHub-d" -srcfolder "$DMG_STAGE" -ov -format UDZO "dist/github-d-${TAG}-macos-${{ matrix.arch }}.dmg"
 
+          # Portable ZIP containing GitHub-d.app
+          PORT_STAGE="dist/macos_portable"
+          mkdir -p "$PORT_STAGE"
+          cp -R "$APP" "$PORT_STAGE/"
+          cp README.md README.zh-CN.md LICENSE "$PORT_STAGE/"
+          ditto -c -k --sequesterRsrc "$PORT_STAGE" "dist/github-d-${TAG}-macos-${{ matrix.arch }}-portable.zip"
+
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}-dist
-          path: dist/*.dmg
+          path: |
+            dist/*.dmg
+            dist/*.zip
 
   linux:
     needs: meta
@@ -180,11 +189,11 @@ jobs:
           mkdir -p dist
 
           # Portable tar.gz
-          STAGE="dist/github-d-${TAG}-linux-x86_64"
+          STAGE="dist/github-d-${TAG}-linux-x86_64-portable"
           mkdir -p "$STAGE"
           cp target/release/github-d "$STAGE/"
           cp README.md README.zh-CN.md LICENSE "$STAGE/"
-          tar -C dist -czf "dist/github-d-${TAG}-linux-x86_64.tar.gz" "github-d-${TAG}-linux-x86_64"
+          tar -C dist -czf "dist/github-d-${TAG}-linux-x86_64-portable.tar.gz" "github-d-${TAG}-linux-x86_64-portable"
 
           # Debian .deb package
           DEB="dist/deb_pkg"
