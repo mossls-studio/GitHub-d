@@ -156,17 +156,23 @@ impl SetupApp {
                             .font(bold(15.0))
                             .color(t.fg_default),
                     );
-                    Frame::new()
-                        .fill(t.accent_muted)
-                        .corner_radius(10)
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("v{}", install::APP_VERSION))
-                                    .font(mono(11.0))
-                                    .color(t.accent_fg),
-                            );
-                        });
+                    let ver_str = format!("v{}", install::APP_VERSION);
+                    let ver_font = mono(11.0);
+                    let ver_w = ui
+                        .painter()
+                        .layout_no_wrap(ver_str.clone(), ver_font.clone(), t.accent_fg)
+                        .size()
+                        .x;
+                    let (vr, _) = ui.allocate_exact_size(vec2(ver_w + 14.0, 20.0), Sense::hover());
+                    let vp = ui.painter_at(vr);
+                    vp.rect_filled(vr, CornerRadius::same(10), t.accent_muted);
+                    vp.text(
+                        vr.center(),
+                        Align2::CENTER_CENTER,
+                        ver_str,
+                        ver_font,
+                        t.accent_fg,
+                    );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let theme_lbl = if t.mode == Mode::Dark {
