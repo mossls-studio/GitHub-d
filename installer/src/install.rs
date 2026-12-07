@@ -8,6 +8,17 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::Sender;
 
+fn hidden_cmd(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 pub const APP_VERSION: &str = env!("GITHUB_D_VERSION");
 pub fn has_payload() -> bool {
     option_env!("GITHUB_D_HAS_PAYLOAD") == Some("1")
@@ -106,7 +117,7 @@ pub fn pick_folder(initial: &str) -> Option<String> {
              if ('{escaped}' -ne '' -and (Test-Path '{escaped}')) {{ $d.SelectedPath = '{escaped}' }}; \
              if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ Write-Output $d.SelectedPath }}"
         );
-        let out = Command::new("powershell")
+        let out = hidden_cmd("powershell")
             .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", &ps])
             .output()
             .ok()?;
@@ -203,7 +214,7 @@ fn do_install(opts: &InstallOptions, send: &dyn Fn(f32, &str)) -> Result<(), Str
     send(0.08, "[1/5] Stopping running GitHub-d instances if any...");
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let _ = hidden_cmd("taskkill")
             .args(["/F", "/IM", "github-d.exe"])
             .output();
     }
@@ -303,7 +314,7 @@ fn do_install(opts: &InstallOptions, send: &dyn Fn(f32, &str)) -> Result<(), Str
                     ("NoModify", "REG_DWORD", "1"),
                     ("NoRepair", "REG_DWORD", "1"),
                 ] {
-                    let _ = Command::new("reg")
+                    let _ = hidden_cmd("reg")
                         .args(["add", key, "/v", name, "/t", typ, "/d", val, "/f"])
                         .output();
                 }
@@ -364,7 +375,7 @@ fn create_win_shortcut(lnk_ps_expr: &str, target: &str, workdir: &str, icon: &st
          $s.IconLocation = '{i}'; \
          $s.Save()"
     );
-    let _ = Command::new("powershell")
+    let _ = hidden_cmd("powershell")
         .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
         .output();
 }
@@ -381,21 +392,21 @@ pub fn spawn_uninstall(dir: PathBuf, tx: Sender<InstallEvent>, ctx: egui::Contex
         send(0.2, "[1/3] Stopping GitHub-d...");
         #[cfg(windows)]
         {
-            let _ = Command::new("taskkill")
+            let _ = hidden_cmd("taskkill")
                 .args(["/F", "/IM", "github-d.exe"])
                 .output();
         }
         send(0.55, "[2/3] Removing shortcuts & registry entries...");
         #[cfg(windows)]
         {
-            let _ = Command::new("reg")
+            let _ = hidden_cmd("reg")
                 .args([
                     "delete",
                     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\GitHub-d",
                     "/f",
                 ])
                 .output();
-            let _ = Command::new("powershell")
+            let _ = hidden_cmd("powershell")
                 .args([
                     "-NoProfile",
                     "-WindowStyle",
@@ -412,7 +423,7 @@ pub fn spawn_uninstall(dir: PathBuf, tx: Sender<InstallEvent>, ctx: egui::Contex
         #[cfg(windows)]
         {
             let d = dir.to_string_lossy().to_string();
-            let _ = Command::new("cmd")
+            let _ = hidden_cmd("cmd")
                 .args([
                     "/C",
                     &format!("ping 127.0.0.1 -n 2 >nul & rmdir /S /Q \"{d}\""),
