@@ -33,6 +33,10 @@ impl PanelKind {
         PanelKind::Profile,
     ];
 
+    pub fn title_l(self, lang: crate::i18n::UiLang) -> &'static str {
+        crate::i18n::tr(lang, self.title())
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             PanelKind::Repos => "仓库",
@@ -494,6 +498,7 @@ pub fn render_dock<F>(
     root: &mut DockNode,
     runtime: &mut DockRuntime,
     t: &Theme,
+    lang: crate::i18n::UiLang,
     total_rect: Rect,
     render_panel: &mut F,
 ) -> bool
@@ -514,6 +519,7 @@ where
         total_panels,
         runtime,
         t,
+        lang,
         &mut split_counter,
         &mut leaf_counter,
         &mut leaf_targets,
@@ -574,7 +580,7 @@ where
             tip_painter.text(
                 chip_rect.center(),
                 Align2::CENTER_CENTER,
-                moving.title(),
+                moving.title_l(lang),
                 bold(12.0),
                 t.fg_default,
             );
@@ -600,6 +606,7 @@ fn render_node<F>(
     total_panels: usize,
     runtime: &mut DockRuntime,
     t: &Theme,
+    lang: crate::i18n::UiLang,
     split_id: &mut usize,
     leaf_id: &mut usize,
     leaf_targets: &mut Vec<LeafTarget>,
@@ -649,6 +656,7 @@ fn render_node<F>(
                 total_panels,
                 runtime,
                 t,
+                lang,
                 split_id,
                 leaf_id,
                 leaf_targets,
@@ -663,6 +671,7 @@ fn render_node<F>(
                 total_panels,
                 runtime,
                 t,
+                lang,
                 split_id,
                 leaf_id,
                 leaf_targets,
@@ -738,7 +747,7 @@ fn render_node<F>(
             let mut x = tab_bar_rect.min.x;
             for (ti, &kind) in tabs.iter().enumerate() {
                 let is_act = ti == *active;
-                let title = kind.title();
+                let title = kind.title_l(lang);
                 let font = if is_act { bold(12.0) } else { prop(12.0) };
                 let tw = md::text_width(&p, title, &font);
                 let show_close = total_panels > 1;

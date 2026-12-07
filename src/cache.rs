@@ -61,9 +61,7 @@ pub struct Store {
 }
 
 fn db_path() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let mut p = PathBuf::from(base);
-    p.push("github-d");
+    let mut p = crate::state::app_data_dir()?;
     p.push("cache.db");
     Some(p)
 }

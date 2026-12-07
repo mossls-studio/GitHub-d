@@ -12,6 +12,7 @@ mod cache;
 mod diff;
 mod dock;
 mod download;
+mod i18n;
 mod icons;
 mod img;
 mod md;
@@ -38,11 +39,106 @@ fn setup_fonts(ctx: &egui::Context) {
             .map(|b| Arc::new(egui::FontData::from_owned(b)))
     };
 
-    // 正文：Material 推荐 Roboto（回退 Segoe UI）
-    if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\Roboto-Regular.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-    ]) {
+    #[cfg(windows)]
+    let (ui_paths, bold_paths, mono_paths, cjk_paths, cjk_bold_paths, ja_paths, ja_bold_paths, sym_paths): (
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+    ) = (
+        &[r"C:\Windows\Fonts\Roboto-Regular.ttf", r"C:\Windows\Fonts\segoeui.ttf"],
+        &[r"C:\Windows\Fonts\Roboto-Bold.ttf", r"C:\Windows\Fonts\Roboto-Medium.ttf", r"C:\Windows\Fonts\segoeuib.ttf"],
+        &[r"C:\Windows\Fonts\RobotoMono-Regular.ttf", r"C:\Windows\Fonts\CascadiaMono.ttf"],
+        &[r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\Deng.ttf"],
+        &[r"C:\Windows\Fonts\Dengb.ttf", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\msyh.ttc"],
+        &[r"C:\Windows\Fonts\YuGothR.ttc", r"C:\Windows\Fonts\meiryo.ttc"],
+        &[r"C:\Windows\Fonts\YuGothB.ttc", r"C:\Windows\Fonts\meiryob.ttc"],
+        &[r"C:\Windows\Fonts\seguiemj.ttf", r"C:\Windows\Fonts\seguisym.ttf"],
+    );
+
+    #[cfg(target_os = "macos")]
+    let (ui_paths, bold_paths, mono_paths, cjk_paths, cjk_bold_paths, ja_paths, ja_bold_paths, sym_paths): (
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+    ) = (
+        &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc"],
+        &["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/HelveticaNeue.ttc"],
+        &["/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Menlo.ttc"],
+        &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ],
+        &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ],
+        &[
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        ],
+        &["/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc"],
+        &[
+            "/System/Library/Fonts/Apple Color Emoji.ttc",
+            "/System/Library/Fonts/Apple Symbols.ttf",
+        ],
+    );
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let (ui_paths, bold_paths, mono_paths, cjk_paths, cjk_bold_paths, ja_paths, ja_bold_paths, sym_paths): (
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+        &[&str],
+    ) = (
+        &[
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        ],
+        &[
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        ],
+        &[
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        ],
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ],
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ],
+        &[],
+        &[],
+        &[
+            "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        ],
+    );
+
+    if let Some(f) = load_first(ui_paths) {
         fonts.font_data.insert("ui".to_owned(), f);
         fonts
             .families
@@ -50,14 +146,7 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "ui".to_owned());
     }
-    timing::mark("字体：Roboto / Segoe UI 已读");
-
-    // 粗体：Roboto Bold（回退 Roboto Medium / Segoe UI Bold）
-    if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\Roboto-Bold.ttf",
-        r"C:\Windows\Fonts\Roboto-Medium.ttf",
-        r"C:\Windows\Fonts\segoeuib.ttf",
-    ]) {
+    if let Some(f) = load_first(bold_paths) {
         fonts.font_data.insert("uibold".to_owned(), f);
         fonts
             .families
@@ -65,12 +154,7 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .push("uibold".to_owned());
     }
-
-    // 等宽：Roboto Mono（回退 Cascadia Mono）
-    if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\RobotoMono-Regular.ttf",
-        r"C:\Windows\Fonts\CascadiaMono.ttf",
-    ]) {
+    if let Some(f) = load_first(mono_paths) {
         fonts.font_data.insert("code".to_owned(), f);
         fonts
             .families
@@ -78,24 +162,13 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .insert(0, "code".to_owned());
     }
-    timing::mark("字体：Roboto Bold + Roboto Mono 已读");
-
-    // 中文兜底：常规/等宽优先静态微软雅黑（清晰 400 字重），回退等线；移除可变字体 NotoSansSC-VF（避免 100 极细发虚）
-    if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\Deng.ttf",
-    ]) {
+    if let Some(f) = load_first(cjk_paths) {
         fonts.font_data.insert("cjk".to_owned(), f);
         for fam in [FontFamily::Proportional, FontFamily::Monospace] {
             fonts.families.entry(fam).or_default().push("cjk".to_owned());
         }
     }
-    // 粗体中文：使用静态 Dengb.ttf（等线 Bold），避免 msyhbd.ttc 在无 hinting 的 ab_glyph 下出现笔画断裂/错乱
-    if let Some(f) = load_first(&[
-        r"C:\Windows\Fonts\Dengb.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
-    ]) {
+    if let Some(f) = load_first(cjk_bold_paths) {
         fonts.font_data.insert("cjk_bold".to_owned(), f);
         fonts
             .families
@@ -103,27 +176,31 @@ fn setup_fonts(ctx: &egui::Context) {
             .or_default()
             .push("cjk_bold".to_owned());
     }
-    timing::mark("字体：雅黑 / 等线 Bold 已读");
-
-    // Emoji 与符号兜底，消除 □ 方块
-    if let Some(f) = load_first(&[r"C:\Windows\Fonts\seguiemj.ttf"]) {
-        fonts.font_data.insert("emoji".to_owned(), f);
-        for fam in [
-            FontFamily::Proportional,
-            FontFamily::Monospace,
-            FontFamily::Name("bold".into()),
-        ] {
-            fonts.families.entry(fam).or_default().push("emoji".to_owned());
+    if let Some(f) = load_first(ja_paths) {
+        fonts.font_data.insert("ja".to_owned(), f);
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(fam).or_default().push("ja".to_owned());
         }
     }
-    if let Some(f) = load_first(&[r"C:\Windows\Fonts\seguisym.ttf"]) {
-        fonts.font_data.insert("sym".to_owned(), f);
-        for fam in [
-            FontFamily::Proportional,
-            FontFamily::Monospace,
-            FontFamily::Name("bold".into()),
-        ] {
-            fonts.families.entry(fam).or_default().push("sym".to_owned());
+    if let Some(f) = load_first(ja_bold_paths) {
+        fonts.font_data.insert("ja_bold".to_owned(), f);
+        fonts
+            .families
+            .entry(FontFamily::Name("bold".into()))
+            .or_default()
+            .push("ja_bold".to_owned());
+    }
+    for (idx, p) in sym_paths.iter().enumerate() {
+        if let Ok(b) = std::fs::read(p) {
+            let key = format!("sym_{idx}");
+            fonts.font_data.insert(key.clone(), Arc::new(egui::FontData::from_owned(b)));
+            for fam in [
+                FontFamily::Proportional,
+                FontFamily::Monospace,
+                FontFamily::Name("bold".into()),
+            ] {
+                fonts.families.entry(fam).or_default().push(key.clone());
+            }
         }
     }
 

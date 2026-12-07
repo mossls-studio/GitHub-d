@@ -31,14 +31,33 @@ impl Platform {
         Platform::Other,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn current() -> Self {
+        #[cfg(windows)]
+        {
+            Platform::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Platform::MacOS
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Platform::Linux
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            Platform::Other
+        }
+    }
+
+    pub fn label_l(self, lang: crate::i18n::UiLang) -> &'static str {
         match self {
             Platform::Windows => "Windows",
-            Platform::MacOS => "macOS (苹果电脑)",
+            Platform::MacOS => if lang == crate::i18n::UiLang::Zh { "macOS (苹果电脑)" } else { "macOS" },
             Platform::Linux => "Linux",
-            Platform::Android => "Android (安卓)",
-            Platform::Ios => "iOS (苹果手机/平板)",
-            Platform::Other => "其他 / 源码与校验文件",
+            Platform::Android => if lang == crate::i18n::UiLang::Zh { "Android (安卓)" } else { "Android" },
+            Platform::Ios => if lang == crate::i18n::UiLang::Zh { "iOS (苹果手机/平板)" } else { "iOS" },
+            Platform::Other => crate::i18n::tr(lang, "其他 / 源码与校验文件"),
         }
     }
 
@@ -171,8 +190,17 @@ impl Default for DownloadConfig {
     }
 }
 
-/// 默认下载到 GitHub-d 根目录下的 `download` 文件夹
+/// 默认下载目录：Windows 下为程序根目录 `download`，macOS/Linux 下为 `~/Downloads/github-d`
 pub fn default_download_dir() -> String {
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let mut p = PathBuf::from(home);
+            p.push("Downloads");
+            p.push("github-d");
+            return p.to_string_lossy().to_string();
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             let pname = parent
@@ -600,6 +628,30 @@ pub fn open_folder_select(path: &Path) {
             let _ = Command::new("explorer.exe").arg(dir).spawn();
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        if path.exists() && path.is_file() {
+            let _ = Command::new("open").arg("-R").arg(path).spawn();
+        } else {
+            let dir = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            let _ = fs::create_dir_all(dir);
+            let _ = Command::new("open").arg(dir).spawn();
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = fs::create_dir_all(dir);
+        let _ = Command::new("xdg-open").arg(dir).spawn();
+    }
 }
 
 pub fn pick_folder_dialog(initial: &str) -> Option<String> {
@@ -620,7 +672,43 @@ pub fn pick_folder_dialog(initial: &str) -> Option<String> {
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if path.is_empty() { None } else { Some(path) }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = initial;
+        let out = Command::new("osascript")
+            .args(["-e", "POSIX path of (choose folder with prompt \"Select download folder\")"])
+            .output()
+            .ok()?;
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if path.is_empty() { None } else { Some(path) }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=Select download folder"])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+        if let Ok(out) = Command::new("kdialog")
+            .args(["--getexistingdirectory", initial])
+            .output()
+        {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = initial;
         None

@@ -354,20 +354,18 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// 相对时间：GitHub 列表里那种「3 小时前」
-pub fn rel_time(iso: &str) -> String {
+/// 相对时间（按界面语言格式化）
+pub fn rel_time_l(iso: &str, lang: crate::i18n::UiLang) -> String {
     let Some(ts) = parse_iso(iso) else {
         return String::new();
     };
     let diff = (now_secs() - ts).max(0);
-    match diff {
-        0..=59 => "刚刚".to_string(),
-        60..=3599 => format!("{} 分钟前", diff / 60),
-        3600..=86399 => format!("{} 小时前", diff / 3600),
-        86400..=2_591_999 => format!("{} 天前", diff / 86400),
-        2_592_000..=31_535_999 => format!("{} 个月前", diff / 2_592_000),
-        _ => format!("{} 年前", diff / 31_536_000),
-    }
+    crate::i18n::fmt_rel_time(lang, diff)
+}
+
+/// 相对时间：GitHub 列表里那种「3 小时前」
+pub fn rel_time(iso: &str) -> String {
+    rel_time_l(iso, crate::i18n::UiLang::Zh)
 }
 
 /// 绝对时间：`2026-12-05 18:14`
@@ -378,13 +376,18 @@ pub fn abs_time(iso: &str) -> String {
     format!("{} {}", &iso[0..10], &iso[11..16])
 }
 
-pub fn state_text(state: State, kind: ItemKind) -> &'static str {
-    match (state, kind) {
+pub fn state_text_l(state: State, kind: ItemKind, lang: crate::i18n::UiLang) -> &'static str {
+    let zh = match (state, kind) {
         (State::Open, ItemKind::Issue) => "开放",
         (State::Open, ItemKind::PullRequest) => "开放",
         (State::Closed, ItemKind::Issue) => "已关闭",
         (State::Closed, ItemKind::PullRequest) => "已关闭",
         (State::Merged, _) => "已合并",
         (State::Draft, _) => "草稿",
-    }
+    };
+    crate::i18n::tr(lang, zh)
+}
+
+pub fn state_text(state: State, kind: ItemKind) -> &'static str {
+    state_text_l(state, kind, crate::i18n::UiLang::Zh)
 }

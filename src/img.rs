@@ -34,9 +34,7 @@ pub struct ImageStore {
 impl ImageStore {
     pub fn new() -> Self {
         let (tx, rx) = channel();
-        let cache_dir = std::env::var_os("LOCALAPPDATA").map(|base| {
-            let mut p = PathBuf::from(base);
-            p.push("github-d");
+        let cache_dir = crate::state::app_data_dir().map(|mut p| {
             p.push("img-cache");
             let _ = std::fs::create_dir_all(&p);
             p

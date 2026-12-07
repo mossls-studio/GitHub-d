@@ -1,22 +1,26 @@
-# Rust（target 在任何层级都要忽略，不能只写 /target/）
+# Rust
 target/
-# Cargo.lock 对应用类项目要提交，不忽略
-
-# Node / 前端
-node_modules/
 dist/
+
+# Node / frontend
+node_modules/
 build/
 
-# 探针产物
+# Logs
 docs/probe-raw.log
 *.log
 
-# 凭据
+# Local workspace / downloads
+.workbuddy/
+download/
+
+# Secrets
 .env
 *.key
 *.pem
 secrets*
 
-# 系统
+# OS
 Thumbs.db
 desktop.ini
+.DS_Store

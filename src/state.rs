@@ -16,14 +16,54 @@ pub struct State {
     pub translate: crate::translate::TranslateConfig,
     pub layout: crate::dock::WorkspaceState,
     pub ui_scale: Option<f32>,
+    pub ui_lang: Option<crate::i18n::UiLang>,
     pub default_tab: Option<String>,
     pub download: crate::download::DownloadConfig,
 }
 
+/// 跨平台应用数据目录：
+/// - Windows: `%LOCALAPPDATA%\github-d`
+/// - macOS: `~/Library/Application Support/github-d`
+/// - Linux/Unix: `$XDG_DATA_HOME/github-d` 或 `~/.local/share/github-d`
+pub fn app_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    {
+        let base = std::env::var_os("LOCALAPPDATA")?;
+        let mut p = std::path::PathBuf::from(base);
+        p.push("github-d");
+        return Some(p);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")?;
+        let mut p = std::path::PathBuf::from(home);
+        p.push("Library");
+        p.push("Application Support");
+        p.push("github-d");
+        return Some(p);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            let mut p = std::path::PathBuf::from(xdg);
+            p.push("github-d");
+            return Some(p);
+        }
+        let home = std::env::var_os("HOME")?;
+        let mut p = std::path::PathBuf::from(home);
+        p.push(".local");
+        p.push("share");
+        p.push("github-d");
+        return Some(p);
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
 pub fn avatar_cache_path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let mut p = std::path::PathBuf::from(base);
-    p.push("github-d");
+    let mut p = app_data_dir()?;
     p.push("avatar256.bin");
     Some(p)
 }
@@ -57,9 +97,7 @@ fn read_pair(v: &Value, key: &str) -> Option<[f32; 2]> {
 }
 
 fn path() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    let mut p = std::path::PathBuf::from(base);
-    p.push("github-d");
+    let mut p = app_data_dir()?;
     p.push("state.json");
     Some(p)
 }
@@ -112,6 +150,10 @@ pub fn load() -> State {
             .get("ui_scale")
             .and_then(|x| x.as_f64())
             .map(|f| f as f32),
+        ui_lang: v
+            .get("ui_lang")
+            .and_then(|x| x.as_str())
+            .and_then(crate::i18n::UiLang::from_code),
         default_tab: v
             .get("default_tab")
             .and_then(|x| x.as_str())
@@ -146,6 +188,7 @@ pub fn save(state: &State) {
         "translate": state.translate,
         "layout": state.layout,
         "ui_scale": state.ui_scale,
+        "ui_lang": state.ui_lang.map(|l| l.code()),
         "default_tab": state.default_tab,
         "download": state.download,
     });

@@ -231,6 +231,7 @@ pub struct App {
 
     translate_modal_open: bool,
     settings_tab: SettingsTab,
+    ui_lang: crate::i18n::UiLang,
     translator: Arc<crate::translate::Translator>,
     images: crate::img::ImageStore,
     trans_tx: Sender<(u64, String, crate::translate::TranslateConfig, String)>,
@@ -454,6 +455,10 @@ impl App {
             ctx.set_zoom_factor(scale.clamp(0.85, 1.35));
         }
 
+        let init_lang = state
+            .ui_lang
+            .unwrap_or_else(crate::i18n::UiLang::detect_system);
+
         let init_tab = match state.default_tab.as_deref() {
             Some("issues") => Tab::Issues,
             Some("prs") => Tab::PullRequests,
@@ -481,6 +486,7 @@ impl App {
             workspace_save_name: String::new(),
             translate_modal_open: false,
             settings_tab: SettingsTab::Profile,
+            ui_lang: init_lang,
             translator,
             images: crate::img::ImageStore::new(),
             trans_tx,
@@ -2448,7 +2454,9 @@ impl App {
                     );
 
                     ui.add_space(6.0);
-                    let ws_label = format!("工作区：{}", self.state.layout.active);
+                    let lang = self.ui_lang;
+                    let ws_disp = crate::i18n::tr(lang, &self.state.layout.active);
+                    let ws_label = format!("{}{}", crate::i18n::tr(lang, "工作区："), ws_disp);
                     let ws_resp = chip_button(ui, &ws_label, self.workspace_menu_open, t)
                         .on_hover_text("切换、保存或自定义 AE 风格工作区布局");
                     self.workspace_btn_rect = Some(ws_resp.rect);
@@ -2459,7 +2467,7 @@ impl App {
                     ui.add_space(4.0);
                     let jump_resp = ui.add(
                         TextEdit::singleline(&mut self.jump_input)
-                            .hint_text("直达 owner/repo (Ctrl+K)")
+                            .hint_text(crate::i18n::tr(lang, "直达 owner/repo (Ctrl+K)…"))
                             .desired_width(175.0),
                     );
                     if self.focus_jump {
@@ -2616,7 +2624,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(14.0);
             ui.label(
-                RichText::new("仓库")
+                RichText::new(crate::i18n::tr(self.ui_lang, "仓库"))
                     .font(bold(13.0))
                     .color(t.fg_default),
             );
@@ -2677,6 +2685,7 @@ impl App {
             };
         let bilingual = self.state.translate.bilingual;
 
+        let lang = self.ui_lang;
         ScrollArea::vertical()
             .id_salt("repos_scroll")
             .auto_shrink([false, false])
@@ -2685,7 +2694,7 @@ impl App {
                     let idx = filtered[i];
                     let repo = &self.repos[idx];
                     let tr_name = tr_names.get(i).and_then(|x| x.as_deref());
-                    if draw_repo_row(ui, repo, selected == Some(idx), tr_name, bilingual, t)
+                    if draw_repo_row(ui, repo, selected == Some(idx), tr_name, bilingual, t, lang)
                         .clicked()
                     {
                         clicked = Some(idx);
@@ -2804,9 +2813,9 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add_space(14.0);
                 for (label, f) in [
-                    ("开放", StateFilter::Open),
-                    ("已关闭", StateFilter::Closed),
-                    ("全部", StateFilter::All),
+                    (crate::i18n::tr(self.ui_lang, "开放"), StateFilter::Open),
+                    (crate::i18n::tr(self.ui_lang, "已关闭"), StateFilter::Closed),
+                    (crate::i18n::tr(self.ui_lang, "全部"), StateFilter::All),
                 ] {
                     if chip_button(ui, label, self.state_filter == f, t).clicked() {
                         want_filter = Some(f);
@@ -2819,13 +2828,15 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_space(14.0);
-                    if primer_button(ui, "新建 Issue", t, true).clicked() {
+                    if primer_button(ui, crate::i18n::tr(self.ui_lang, "新建 Issue"), t, true)
+                        .clicked()
+                    {
                         want_new_issue = true;
                     }
                     let fw = (ui.available_width() - 8.0).clamp(100.0, 190.0);
                     ui.add(
                         TextEdit::singleline(&mut self.item_filter)
-                            .hint_text("筛选标题 / 作者 / #号")
+                            .hint_text(crate::i18n::tr(self.ui_lang, "筛选标题 / 作者 / #号"))
                             .desired_width(fw),
                     );
                 });
@@ -2935,6 +2946,7 @@ impl App {
                 } else {
                     vec![None; visible_owned.len()]
                 };
+            let lang = self.ui_lang;
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), list_h),
                 Layout::top_down(Align::Min),
@@ -2945,8 +2957,15 @@ impl App {
                             for i in range {
                                 let it = &visible_owned[i];
                                 let tr_title = tr_titles.get(i).and_then(|x| x.as_deref());
-                                if draw_item_row(ui, it, selected == Some(it.number), tr_title, t)
-                                    .clicked()
+                                if draw_item_row(
+                                    ui,
+                                    it,
+                                    selected == Some(it.number),
+                                    tr_title,
+                                    t,
+                                    lang,
+                                )
+                                .clicked()
                                 {
                                     clicked_item = Some(it.number);
                                 }
@@ -3509,20 +3528,21 @@ impl App {
                     .filter(|r| r.owner.eq_ignore_ascii_case(&self.viewer.login))
                     .count()
             });
+        let lang = self.ui_lang;
         let stars_label = if self.stars.is_empty() {
             "Stars".to_string()
         } else {
             format!("Stars ({})", self.stars.len())
         };
         let orgs_label = if self.orgs.is_empty() {
-            "组织".to_string()
+            crate::i18n::tr(lang, "组织").to_string()
         } else {
-            format!("组织 ({})", self.orgs.len())
+            format!("{} ({})", crate::i18n::tr(lang, "组织"), self.orgs.len())
         };
         let repos_label = if repo_count == 0 {
-            "存储库".to_string()
+            crate::i18n::tr(lang, "存储库").to_string()
         } else {
-            format!("存储库 ({repo_count})")
+            format!("{} ({repo_count})", crate::i18n::tr(lang, "存储库"))
         };
 
         Frame::new()
@@ -3530,7 +3550,7 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (label, tb) in [
-                        ("概述", ProfileTab::Overview),
+                        (crate::i18n::tr(lang, "概述"), ProfileTab::Overview),
                         (repos_label.as_str(), ProfileTab::Repos),
                         (stars_label.as_str(), ProfileTab::Stars),
                         ("Gists", ProfileTab::Gists),
@@ -3540,7 +3560,7 @@ impl App {
                             want_tab = Some(tb);
                         }
                     }
-                    if compact_button(ui, "刷新", t, false).clicked() {
+                    if compact_button(ui, crate::i18n::tr(lang, "刷新"), t, false).clicked() {
                         want_refresh = true;
                     }
                     if self.profile_loading
@@ -3974,16 +3994,19 @@ impl App {
         let mut want_refresh = false;
         let mut open_repo: Option<String> = None;
 
+        let lang = self.ui_lang;
         Frame::new()
             .inner_margin(Margin::symmetric(16, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if compact_button(ui, "← 返回个人中心", t, false).clicked() {
+                    if compact_button(ui, crate::i18n::tr(lang, "← 返回个人中心"), t, false)
+                        .clicked()
+                    {
                         want_back = true;
                     }
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(format!("组织 · @{org_login}"))
+                        RichText::new(format!("{} · @{org_login}", crate::i18n::tr(lang, "组织")))
                             .font(bold(13.5))
                             .color(t.fg_default),
                     );
@@ -3992,12 +4015,16 @@ impl App {
                         icons::dots(&ui.painter_at(r), r.center(), 4.5, t.fg_muted);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if compact_button(ui, "组织设置 ↗", t, false).clicked() {
+                        if compact_button(ui, crate::i18n::tr(lang, "组织设置 ↗"), t, false)
+                            .clicked()
+                        {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(format!(
                                 "https://github.com/organizations/{org_login}/settings/profile"
                             )));
                         }
-                        if compact_button(ui, "网页打开 ↗", t, false).clicked() {
+                        if compact_button(ui, crate::i18n::tr(lang, "网页打开 ↗"), t, false)
+                            .clicked()
+                        {
                             let url = self
                                 .org_detail
                                 .as_ref()
@@ -4006,7 +4033,7 @@ impl App {
                                 .unwrap_or_else(|| format!("https://github.com/{org_login}"));
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         }
-                        if compact_button(ui, "刷新", t, false).clicked() {
+                        if compact_button(ui, crate::i18n::tr(lang, "刷新"), t, false).clicked() {
                             want_refresh = true;
                         }
                     });
@@ -4153,7 +4180,12 @@ impl App {
                                                 );
                                             }
                                             if org.is_verified {
-                                                tag_badge(ui, "已验证", t.success, t.success_muted);
+                                                tag_badge(
+                                                    ui,
+                                                    crate::i18n::tr(lang, "已验证"),
+                                                    t.success,
+                                                    t.success_muted,
+                                                );
                                             }
                                         });
                                         let show_desc = tr_org_desc
@@ -4175,14 +4207,17 @@ impl App {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.spacing_mut().item_spacing = vec2(12.0, 4.0);
                                             ui.label(
-                                                RichText::new(format!("{} 关注者", org.followers))
-                                                    .font(prop(12.0))
-                                                    .color(t.fg_muted),
+                                                RichText::new(crate::i18n::fmt_followers(
+                                                    lang,
+                                                    org.followers,
+                                                ))
+                                                .font(prop(12.0))
+                                                .color(t.fg_muted),
                                             );
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} 个公开仓库",
-                                                    org.public_repos
+                                                RichText::new(crate::i18n::fmt_public_repos(
+                                                    lang,
+                                                    org.public_repos,
                                                 ))
                                                 .font(prop(12.0))
                                                 .color(t.fg_muted),
@@ -4238,11 +4273,24 @@ impl App {
 
                         ui.add_space(12.0);
                         // 2. 子标签页：概述 / 仓库 / 成员
-                        let repos_tab_lbl = format!("仓库 ({})", org.repos.len());
-                        let people_tab_lbl = format!("成员 ({})", org.members.len());
+                        let repos_tab_lbl = format!(
+                            "{} ({})",
+                            crate::i18n::tr(lang, "仓库"),
+                            org.repos.len()
+                        );
+                        let people_tab_lbl = format!(
+                            "{} ({})",
+                            crate::i18n::tr(lang, "成员"),
+                            org.members.len()
+                        );
                         ui.horizontal_wrapped(|ui| {
-                            if chip_button(ui, "概述", self.org_sub_tab == OrgSubTab::Overview, t)
-                                .clicked()
+                            if chip_button(
+                                ui,
+                                crate::i18n::tr(lang, "概述"),
+                                self.org_sub_tab == OrgSubTab::Overview,
+                                t,
+                            )
+                            .clicked()
                             {
                                 self.org_sub_tab = OrgSubTab::Overview;
                             }
@@ -4493,14 +4541,17 @@ impl App {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.add(
                                         TextEdit::singleline(&mut self.org_repo_filter)
-                                            .hint_text("筛选仓库名 / 描述 / 主题…")
+                                            .hint_text(crate::i18n::tr(
+                                                lang,
+                                                "筛选仓库名 / 描述 / 主题…",
+                                            ))
                                             .desired_width(240.0),
                                     );
                                     ui.add_space(8.0);
                                     for (lbl, s) in [
-                                        ("最近更新", OrgRepoSort::Pushed),
-                                        ("星标最多", OrgRepoSort::Stars),
-                                        ("名称", OrgRepoSort::Name),
+                                        (crate::i18n::tr(lang, "最近更新"), OrgRepoSort::Pushed),
+                                        (crate::i18n::tr(lang, "星标最多"), OrgRepoSort::Stars),
+                                        (crate::i18n::tr(lang, "名称"), OrgRepoSort::Name),
                                     ] {
                                         if chip_button(ui, lbl, self.org_repo_sort == s, t)
                                             .clicked()
@@ -4515,7 +4566,7 @@ impl App {
                                     ui.horizontal_wrapped(|ui| {
                                         if chip_button(
                                             ui,
-                                            "全部语言",
+                                            crate::i18n::tr(lang, "全部语言"),
                                             self.org_repo_lang.is_empty(),
                                             t,
                                         )
@@ -4707,11 +4758,9 @@ impl App {
                                                     }
                                                     if !r.updated_at.is_empty() {
                                                         ui.label(
-                                                            RichText::new(format!(
-                                                                "更新于 {}",
-                                                                crate::model::rel_time(
-                                                                    &r.updated_at
-                                                                )
+                                                            RichText::new(crate::model::rel_time_l(
+                                                                &r.updated_at,
+                                                                lang,
                                                             ))
                                                             .font(prop(11.5))
                                                             .color(t.fg_subtle),
@@ -5574,14 +5623,14 @@ impl App {
                                                 continue;
                                             }
                                             let default_open = small_release
-                                                || plat == crate::download::Platform::Windows;
+                                                || plat == crate::download::Platform::current();
                                             let group_open = default_open
                                                 ^ self
                                                     .toggled_asset_groups
                                                     .contains(&(rel.tag.clone(), plat));
                                             let hdr_lbl = format!(
                                                 "{} ({}) · {}",
-                                                plat.label(),
+                                                plat.label_l(self.ui_lang),
                                                 group.len(),
                                                 if group_open { "收起" } else { "展开" }
                                             );
@@ -6392,8 +6441,9 @@ impl App {
 
                         for (name, builtin) in &names {
                             let mark = if name == &active_name { "✓ " } else { "   " };
+                            let disp_name = crate::i18n::tr(self.ui_lang, name);
                             let suffix = if *builtin { "" } else { " *" };
-                            if row_btn(ui, mark, &format!("{name}{suffix}")) {
+                            if row_btn(ui, mark, &format!("{disp_name}{suffix}")) {
                                 switch_to = Some(name.clone());
                                 close_menu = true;
                             }
@@ -6441,7 +6491,7 @@ impl App {
                         ui.add_space(4.0);
                         for (kind, shown) in panel_states {
                             let mark = if shown { "☑ " } else { "☐ " };
-                            if row_btn(ui, mark, kind.title()) {
+                            if row_btn(ui, mark, kind.title_l(self.ui_lang)) {
                                 toggle_panel = Some(kind);
                             }
                         }
@@ -6754,16 +6804,17 @@ impl App {
                         };
 
                         sep(ui);
+                        let lang = self.ui_lang;
                         if !self.login.is_empty() {
-                            if menu_item(ui, icons::person, "个人资料") {
+                            if menu_item(ui, icons::person, crate::i18n::tr(lang, "个人资料")) {
                                 want_profile_tab = Some(ProfileTab::Overview);
                                 close_menu = true;
                             }
-                            if menu_item(ui, icons::repo, "存储库") {
+                            if menu_item(ui, icons::repo, crate::i18n::tr(lang, "存储库")) {
                                 want_profile_tab = Some(ProfileTab::Repos);
                                 close_menu = true;
                             }
-                            if menu_item(ui, icons::star, "星星 (Stars)") {
+                            if menu_item(ui, icons::star, "Stars") {
                                 want_profile_tab = Some(ProfileTab::Stars);
                                 close_menu = true;
                             }
@@ -6771,30 +6822,30 @@ impl App {
                                 want_profile_tab = Some(ProfileTab::Gists);
                                 close_menu = true;
                             }
-                            if menu_item(ui, icons::org, "组织") {
+                            if menu_item(ui, icons::org, crate::i18n::tr(lang, "组织")) {
                                 want_profile_tab = Some(ProfileTab::Orgs);
                                 close_menu = true;
                             }
                             sep(ui);
                         }
-                        if menu_item(ui, icons::globe, "全局翻译设置…") {
+                        if menu_item(ui, icons::globe, crate::i18n::tr(lang, "全局翻译设置…")) {
                             want_settings_tab = Some(SettingsTab::Translate);
                             close_menu = true;
                         }
                         let (theme_icon, theme_txt) = match t.mode {
-                            Mode::Dark => (icons::sun as IconFn, "外观：切换为浅色"),
-                            Mode::Light => (icons::moon as IconFn, "外观：切换为深色"),
+                            Mode::Dark => (icons::sun as IconFn, crate::i18n::tr(lang, "外观：切换为浅色")),
+                            Mode::Light => (icons::moon as IconFn, crate::i18n::tr(lang, "外观：切换为深色")),
                         };
                         if menu_item(ui, theme_icon, theme_txt) {
                             want_toggle_theme = true;
                             close_menu = true;
                         }
-                        if menu_item(ui, icons::refresh, "刷新全部数据") {
+                        if menu_item(ui, icons::refresh, crate::i18n::tr(lang, "刷新全部数据")) {
                             want_refresh = true;
                             close_menu = true;
                         }
                         sep(ui);
-                        if menu_item(ui, icons::gear, "设置") {
+                        if menu_item(ui, icons::gear, crate::i18n::tr(lang, "设置")) {
                             want_settings_tab = Some(SettingsTab::Profile);
                             close_menu = true;
                         }
@@ -6935,7 +6986,7 @@ impl App {
                             if nav_item(
                                 ui,
                                 icons::person,
-                                "个人资料",
+                                crate::i18n::tr(self.ui_lang, "个人资料"),
                                 self.settings_tab == SettingsTab::Profile,
                             ) {
                                 self.settings_tab = SettingsTab::Profile;
@@ -6946,7 +6997,7 @@ impl App {
                             if nav_item(
                                 ui,
                                 icons::org,
-                                "组织管理",
+                                crate::i18n::tr(self.ui_lang, "组织管理"),
                                 self.settings_tab == SettingsTab::Orgs,
                             ) {
                                 self.settings_tab = SettingsTab::Orgs;
@@ -6957,7 +7008,7 @@ impl App {
                             if nav_item(
                                 ui,
                                 icons::sun,
-                                "外观与排版",
+                                crate::i18n::tr(self.ui_lang, "外观与排版"),
                                 self.settings_tab == SettingsTab::Appearance,
                             ) {
                                 self.settings_tab = SettingsTab::Appearance;
@@ -6965,7 +7016,7 @@ impl App {
                             if nav_item(
                                 ui,
                                 icons::globe,
-                                "全局翻译",
+                                crate::i18n::tr(self.ui_lang, "全局翻译"),
                                 self.settings_tab == SettingsTab::Translate,
                             ) {
                                 self.settings_tab = SettingsTab::Translate;
@@ -6973,7 +7024,7 @@ impl App {
                             if nav_item(
                                 ui,
                                 icons::folder,
-                                "下载设置",
+                                crate::i18n::tr(self.ui_lang, "下载设置"),
                                 self.settings_tab == SettingsTab::Download,
                             ) {
                                 self.settings_tab = SettingsTab::Download;
@@ -6981,7 +7032,7 @@ impl App {
                             if nav_item(
                                 ui,
                                 icons::gear,
-                                "缓存与工作区",
+                                crate::i18n::tr(self.ui_lang, "缓存与工作区"),
                                 self.settings_tab == SettingsTab::Storage,
                             ) {
                                 self.settings_tab = SettingsTab::Storage;
@@ -7278,27 +7329,62 @@ impl App {
                                         }
                                     }
                                     SettingsTab::Appearance => {
+                                        let lang = self.ui_lang;
                                         ui.label(
-                                            RichText::new("外观与排版")
+                                            RichText::new(crate::i18n::tr(lang, "外观与排版"))
                                                 .font(bold(15.0))
                                                 .color(t.fg_default),
                                         );
                                         ui.add_space(12.0);
                                         ui.label(
-                                            RichText::new("主题配色")
+                                            RichText::new(crate::i18n::tr(lang, "界面语言"))
+                                                .font(bold(12.5))
+                                                .color(t.fg_default),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for l in crate::i18n::UiLang::ALL {
+                                                if chip_button(
+                                                    ui,
+                                                    l.native_name(),
+                                                    self.ui_lang == l,
+                                                    t,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.ui_lang = l;
+                                                    self.state.ui_lang = Some(l);
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(14.0);
+
+                                        ui.label(
+                                            RichText::new(crate::i18n::tr(lang, "主题配色"))
                                                 .font(bold(12.5))
                                                 .color(t.fg_default),
                                         );
                                         ui.add_space(6.0);
                                         ui.horizontal(|ui| {
-                                            if chip_button(ui, "深色 Dark", t.mode == Mode::Dark, t)
-                                                .clicked()
+                                            if chip_button(
+                                                ui,
+                                                crate::i18n::tr(lang, "深色 (GitHub Dark)"),
+                                                t.mode == Mode::Dark,
+                                                t,
+                                            )
+                                            .clicked()
                                                 && t.mode != Mode::Dark
                                             {
                                                 want_toggle_theme = true;
                                             }
-                                            if chip_button(ui, "浅色 Light", t.mode == Mode::Light, t)
-                                                .clicked()
+                                            if chip_button(
+                                                ui,
+                                                crate::i18n::tr(lang, "浅色 (GitHub Light)"),
+                                                t.mode == Mode::Light,
+                                                t,
+                                            )
+                                            .clicked()
                                                 && t.mode != Mode::Light
                                             {
                                                 want_toggle_theme = true;
@@ -7307,7 +7393,7 @@ impl App {
                                         ui.add_space(14.0);
 
                                         ui.label(
-                                            RichText::new("界面缩放比例")
+                                            RichText::new(crate::i18n::tr(lang, "界面缩放比例"))
                                                 .font(bold(12.5))
                                                 .color(t.fg_default),
                                         );
@@ -7432,8 +7518,10 @@ impl App {
                                             );
                                             for (label, code) in [
                                                 ("简体中文", "zh-CN"),
-                                                ("繁體中文", "zh-TW"),
                                                 ("English", "en"),
+                                                ("Français", "fr"),
+                                                ("Español", "es"),
+                                                ("Русский", "ru"),
                                                 ("日本語", "ja"),
                                             ] {
                                                 if chip_button(
@@ -7855,7 +7943,9 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if primer_button(ui, "关闭", t, false).clicked() {
+                    if primer_button(ui, crate::i18n::tr(self.ui_lang, "关闭"), t, false)
+                        .clicked()
+                    {
                         want_close = true;
                     }
                 });
@@ -8444,6 +8534,7 @@ impl eframe::App for App {
                 &mut root,
                 &mut runtime,
                 &t,
+                self.ui_lang,
                 rect,
                 &mut |ui, kind| match kind {
                     crate::dock::PanelKind::Repos => self.sidebar(ui, &t),
@@ -8821,6 +8912,7 @@ fn draw_repo_row(
     tr_name: Option<&str>,
     bilingual: bool,
     t: &Theme,
+    lang: crate::i18n::UiLang,
 ) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), REPO_ROW_H), Sense::click());
@@ -8859,7 +8951,7 @@ fn draw_repo_row(
         rect.width() - 36.0 - 56.0,
     );
 
-    let rel = rel_time(&repo.updated_at);
+    let rel = crate::model::rel_time_l(&repo.updated_at, lang);
     let meta = format!(
         "{}{} issue · {} PR{}",
         repo.lang
@@ -8913,6 +9005,7 @@ fn draw_item_row(
     selected: bool,
     tr_title: Option<&str>,
     t: &Theme,
+    lang: crate::i18n::UiLang,
 ) -> egui::Response {
     let (rect, resp) =
         ui.allocate_exact_size(vec2(ui.available_width(), ITEM_ROW_H), Sense::click());
@@ -8967,7 +9060,7 @@ fn draw_item_row(
     let meta = format!(
         "#{} · {} · {}",
         item.number,
-        rel_time(&item.updated_at),
+        crate::model::rel_time_l(&item.updated_at, lang),
         item.author
     );
     md::draw_text(

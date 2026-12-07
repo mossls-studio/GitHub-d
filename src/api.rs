@@ -328,7 +328,21 @@ pub fn token_from_git() -> Result<String, String> {
     Err("本机凭据里没有 github.com 的 token".to_string())
 }
 
-/// 直接读 Windows 凭据管理器（快路径，毫秒级），失败再退回 `git credential fill`
+/// 尝试通过 GitHub CLI (`gh auth token`) 读取登录凭据（Windows/macOS/Linux 通用兜底）
+fn token_from_gh_cli() -> Option<String> {
+    let out = Command::new("gh")
+        .args(["auth", "token"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if looks_like_token(&tok) { Some(tok) } else { None }
+}
+
+/// 直接读本机凭据（Windows 凭据管理器快路径 → `git credential fill` → `gh auth token`）
 pub fn token_fast() -> Result<String, String> {
     #[cfg(windows)]
     {
@@ -342,7 +356,16 @@ pub fn token_fast() -> Result<String, String> {
         }
         crate::timing::mark("凭据直读没拿到，回退 git credential fill");
     }
-    token_from_git()
+    match token_from_git() {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            if let Some(t) = token_from_gh_cli() {
+                crate::timing::mark("token 走 gh auth token");
+                return Ok(t);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// 开发用：试各个凭据名，只报哪个命中、长度多少，不打印内容

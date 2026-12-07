@@ -65,17 +65,37 @@ fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
 }
 
-/// 粗筛：过短、纯符号/数字、或目标为中文且原文已是中文时跳过翻译
+fn is_kana(c: char) -> bool {
+    matches!(c as u32, 0x3040..=0x309F | 0x30A0..=0x30FF)
+}
+
+fn is_cyrillic(c: char) -> bool {
+    matches!(c as u32, 0x0400..=0x04FF)
+}
+
+/// 粗筛：过短、纯符号/数字、或目标语言与原文一致时跳过翻译
 pub fn needs_translate(text: &str, target_lang: &str) -> bool {
     let t = text.trim();
     if t.chars().count() < 2 {
         return false;
     }
     let mut cjk = 0usize;
+    let mut kana = 0usize;
+    let mut cyr = 0usize;
+    let mut ascii_alpha = 0usize;
     let mut alpha = 0usize;
     for ch in t.chars() {
-        if is_cjk(ch) {
+        if is_kana(ch) {
+            kana += 1;
+            alpha += 1;
+        } else if is_cjk(ch) {
             cjk += 1;
+            alpha += 1;
+        } else if is_cyrillic(ch) {
+            cyr += 1;
+            alpha += 1;
+        } else if ch.is_ascii_alphabetic() {
+            ascii_alpha += 1;
             alpha += 1;
         } else if ch.is_alphabetic() {
             alpha += 1;
@@ -84,7 +104,17 @@ pub fn needs_translate(text: &str, target_lang: &str) -> bool {
     if alpha == 0 {
         return false;
     }
-    if target_lang.starts_with("zh") && (cjk as f32 / alpha as f32) >= 0.35 {
+    let low = target_lang.to_ascii_lowercase();
+    if low.starts_with("zh") && (cjk as f32 / alpha as f32) >= 0.35 && kana == 0 {
+        return false;
+    }
+    if low.starts_with("ja") && kana > 0 {
+        return false;
+    }
+    if low.starts_with("ru") && (cyr as f32 / alpha as f32) >= 0.35 {
+        return false;
+    }
+    if low.starts_with("en") && (ascii_alpha as f32 / alpha as f32) >= 0.90 {
         return false;
     }
     true
